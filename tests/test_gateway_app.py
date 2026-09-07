@@ -11,7 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gateway"))
 
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
-from noob_gateway.app import RUNTIME_KEY, create_app  # noqa: E402
+from noob_gateway.app import (  # noqa: E402
+    RUNTIME_KEY,
+    ControlTransitionInvalidated,
+    create_app,
+)
 from noob_gateway.config import GatewayConfig, LocalInputConfig  # noqa: E402
 from noob_gateway.control_lease import ControlLease  # noqa: E402
 from noob_gateway.environment_camera import EnvironmentFrame  # noqa: E402
@@ -100,6 +104,7 @@ class FakeVideo:
         self.mode_id = "720p20"
         self.mode_calls = []
         self.mode_error = None
+        self.restore_error = None
         self.switch_started = asyncio.Event()
         self.switch_gate = None
         self.modes = [
@@ -122,6 +127,18 @@ class FakeVideo:
                 "pixel_format": "MJPG",
                 "max_frame_bytes": 4147200,
                 "validated": True,
+                "control_mode": False,
+            },
+            {
+                "id": "720p60-control",
+                "label": "Control Mode - 1280 x 720 - 60 fps",
+                "width": 1280,
+                "height": 720,
+                "fps": 60,
+                "pixel_format": "MJPG",
+                "max_frame_bytes": 1843200,
+                "validated": True,
+                "control_mode": True,
             },
         ]
 
@@ -175,6 +192,12 @@ class FakeVideo:
             await self.switch_gate.wait()
         if self.mode_error is not None:
             raise self.mode_error
+        if (
+            self.restore_error is not None
+            and mode_id == "720p20"
+            and self.mode_id != "720p20"
+        ):
+            raise self.restore_error
         if expected_generation != self.generation:
             raise VideoModeStale()
         if mode_id not in {item["id"] for item in self.modes}:
@@ -597,7 +620,10 @@ class GatewayAppTests(unittest.IsolatedAsyncioTestCase):
         modes = await self.client.get("/api/v1/video/modes", headers=self.auth)
         self.assertEqual(modes.status, 200)
         payload = await modes.json()
-        self.assertEqual([item["id"] for item in payload["modes"]], ["720p20", "1080p30"])
+        self.assertEqual(
+            [item["id"] for item in payload["modes"]],
+            ["720p20", "1080p30", "720p60-control"],
+        )
         self.assertNotIn("mode_id", payload["modes"][0])
 
         switched = await self.client.post(
@@ -705,6 +731,316 @@ class GatewayAppTests(unittest.IsolatedAsyncioTestCase):
         payload = await response.json()
         self.assertEqual(payload["error"], "video_mode_mismatch")
         self.assertTrue(payload["rolled_back"])
+
+    async def test_control_mode_claim_body_is_strict_and_capability_gated(self):
+        for body in (
+            {"control_mode_id": "720p60-control"},
+            {
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": True,
+            },
+            {
+                "control_mode_id": 1,
+                "expected_video_generation": 1,
+            },
+            {
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 1,
+                "extra": 1,
+            },
+        ):
+            with self.subTest(body=body):
+                response = await self.client.post(
+                    "/api/v1/control/claim", json=body, headers=self.auth
+                )
+                self.assertEqual(response.status, 400)
+                local_response = await self.client.post(
+                    "/api/v1/local-input/arm", json=body, headers=self.auth
+                )
+                self.assertEqual(local_response.status, 400)
+
+        ordinary_mode = await self.client.post(
+            "/api/v1/control/claim",
+            json={
+                "control_mode_id": "1080p30",
+                "expected_video_generation": 1,
+            },
+            headers=self.auth,
+        )
+        self.assertEqual(ordinary_mode.status, 400)
+        self.assertEqual((await ordinary_mode.json())["error"], "video_mode_invalid")
+
+        stale = await self.client.post(
+            "/api/v1/control/claim",
+            json={
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 0,
+            },
+            headers=self.auth,
+        )
+        self.assertEqual(stale.status, 409)
+        self.assertEqual((await stale.json())["error"], "video_mode_stale")
+        self.assertFalse((await self.runtime.lease.snapshot()).active)
+
+    async def test_control_mode_claim_and_explicit_release_restore_atomically(self):
+        claimed = await self.client.post(
+            "/api/v1/control/claim",
+            json={
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 1,
+            },
+            headers=self.auth,
+        )
+        self.assertEqual(claimed.status, 200)
+        payload = await claimed.json()
+        lease = payload["lease"]
+        self.assertEqual(payload["video"]["active_mode_id"], "720p60-control")
+        self.assertEqual(
+            payload["control_mode"],
+            {"active": True, "restore_mode_id": "720p20"},
+        )
+        self.assertEqual(self.video.mode_calls, [("720p60-control", 1)])
+
+        released = await self.client.post(
+            "/api/v1/control/release",
+            json={},
+            headers={**self.auth, "X-NOOB-Lease": lease},
+        )
+        self.assertEqual(released.status, 200)
+        result = await released.json()
+        self.assertTrue(result["released"])
+        self.assertEqual(result["control_mode"]["restore_state"], "restored")
+        self.assertEqual(result["video"]["active_mode_id"], "720p20")
+        self.assertEqual(self.serial.releases, 1)
+        self.assertEqual(
+            self.video.mode_calls,
+            [("720p60-control", 1), ("720p20", 2)],
+        )
+        self.assertFalse((await self.runtime.lease.snapshot()).release_required)
+
+    async def test_control_restore_waits_for_confirmed_pico_release(self):
+        claimed = await self.client.post(
+            "/api/v1/control/claim",
+            json={
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 1,
+            },
+            headers=self.auth,
+        )
+        lease = (await claimed.json())["lease"]
+        self.serial.release_gate = asyncio.Event()
+        releasing = asyncio.create_task(
+            self.client.post(
+                "/api/v1/control/release",
+                json={},
+                headers={**self.auth, "X-NOOB-Lease": lease},
+            )
+        )
+        await asyncio.wait_for(self.serial.release_started.wait(), timeout=1)
+        self.assertFalse(releasing.done())
+        self.assertEqual(self.video.mode_calls, [("720p60-control", 1)])
+
+        self.serial.release_gate.set()
+        self.assertEqual((await asyncio.wait_for(releasing, timeout=1)).status, 200)
+        self.assertEqual(self.video.mode_calls[-1], ("720p20", 2))
+
+    async def test_control_mode_reservation_blocks_competing_owners(self):
+        self.video.switch_gate = asyncio.Event()
+        entering = asyncio.create_task(
+            self.client.post(
+                "/api/v1/control/claim",
+                json={
+                    "control_mode_id": "720p60-control",
+                    "expected_video_generation": 1,
+                },
+                headers=self.auth,
+            )
+        )
+        await asyncio.wait_for(self.video.switch_started.wait(), timeout=1)
+
+        claim = await self.client.post(
+            "/api/v1/control/claim", json={}, headers=self.auth
+        )
+        self.assertEqual(claim.status, 409)
+        self.assertEqual((await claim.json())["error"], "video_mode_switching")
+        manual = await self.client.post(
+            "/api/v1/video/mode",
+            json={"mode_id": "1080p30", "expected_generation": 1},
+            headers=self.auth,
+        )
+        self.assertEqual(manual.status, 409)
+        arm = await self.client.post(
+            "/api/v1/local-input/arm", json={}, headers=self.auth
+        )
+        self.assertEqual(arm.status, 409)
+        self.video.switch_gate.set()
+        self.assertEqual((await asyncio.wait_for(entering, timeout=1)).status, 200)
+
+    async def test_release_all_invalidates_pending_control_claim_and_rolls_back(self):
+        self.video.switch_gate = asyncio.Event()
+        entering = asyncio.create_task(
+            self.client.post(
+                "/api/v1/control/claim",
+                json={
+                    "control_mode_id": "720p60-control",
+                    "expected_video_generation": 1,
+                },
+                headers=self.auth,
+            )
+        )
+        await asyncio.wait_for(self.video.switch_started.wait(), timeout=1)
+        released = await self.client.post(
+            "/api/v1/release-all", json={}, headers=self.auth
+        )
+        self.assertEqual(released.status, 200)
+        self.video.switch_gate.set()
+
+        response = await asyncio.wait_for(entering, timeout=1)
+        self.assertEqual(response.status, 409)
+        payload = await response.json()
+        self.assertEqual(payload["error"], "control_claim_cancelled")
+        self.assertTrue(payload["rolled_back"])
+        self.assertEqual(self.video.mode_id, "720p20")
+        self.assertFalse((await self.runtime.lease.snapshot()).active)
+
+    async def test_failed_control_switch_never_issues_a_lease(self):
+        self.video.mode_error = VideoSwitchFailed(
+            "video_mode_mismatch", rolled_back=True
+        )
+        response = await self.client.post(
+            "/api/v1/control/claim",
+            json={
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 1,
+            },
+            headers=self.auth,
+        )
+        self.assertEqual(response.status, 503)
+        self.assertTrue((await response.json())["rolled_back"])
+        self.assertFalse((await self.runtime.lease.snapshot()).active)
+        self.assertIsNone(self.runtime._control_video_restore)
+
+    async def test_failed_control_switch_rollback_is_drained_before_new_owner(self):
+        self.video.mode_error = VideoSwitchFailed(
+            "video_mode_rollback_failed", rolled_back=False
+        )
+        response = await self.client.post(
+            "/api/v1/control/claim",
+            json={
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 1,
+            },
+            headers=self.auth,
+        )
+        self.assertEqual(response.status, 503)
+        self.assertFalse((await self.runtime.lease.snapshot()).active)
+        self.assertEqual(self.runtime._control_video_restore.owner, "recovery")
+
+        self.video.mode_error = None
+        recovered = await self.client.post(
+            "/api/v1/control/claim", json={}, headers=self.auth
+        )
+        self.assertEqual(recovered.status, 200)
+        self.assertEqual(self.video.mode_id, "720p20")
+        self.assertIsNone(self.runtime._control_video_restore)
+
+    async def test_control_restore_failure_does_not_re_latch_released_hid(self):
+        claimed = await self.client.post(
+            "/api/v1/control/claim",
+            json={
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 1,
+            },
+            headers=self.auth,
+        )
+        lease = (await claimed.json())["lease"]
+        self.video.mode_error = VideoSwitchFailed(
+            "video_mode_rollback_failed", rolled_back=False
+        )
+        released = await self.client.post(
+            "/api/v1/control/release",
+            json={},
+            headers={**self.auth, "X-NOOB-Lease": lease},
+        )
+        self.assertEqual(released.status, 200)
+        payload = await released.json()
+        self.assertTrue(payload["released"])
+        self.assertEqual(payload["control_mode"]["restore_state"], "failed")
+        self.assertEqual(
+            payload["control_mode"]["error"], "video_mode_rollback_failed"
+        )
+        snapshot = await self.runtime.lease.snapshot()
+        self.assertFalse(snapshot.active)
+        self.assertFalse(snapshot.release_required)
+        self.assertEqual(self.serial.releases, 1)
+
+    async def test_control_mode_release_all_restores_prior_profile(self):
+        claimed = await self.client.post(
+            "/api/v1/control/claim",
+            json={
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 1,
+            },
+            headers=self.auth,
+        )
+        self.assertEqual(claimed.status, 200)
+        released = await self.client.post(
+            "/api/v1/release-all", json={}, headers=self.auth
+        )
+        self.assertEqual(released.status, 200)
+        payload = await released.json()
+        self.assertTrue(payload["released"])
+        self.assertEqual(payload["control_mode"]["restore_state"], "restored")
+        self.assertEqual(self.video.mode_id, "720p20")
+
+    async def test_expired_control_mode_restores_before_new_lease(self):
+        clock = await self.use_deterministic_lease_clock()
+        claimed = await self.client.post(
+            "/api/v1/control/claim",
+            json={
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 1,
+            },
+            headers=self.auth,
+        )
+        old_lease = (await claimed.json())["lease"]
+        clock.advance(5.1)
+
+        replacement = await self.client.post(
+            "/api/v1/control/claim", json={}, headers=self.auth
+        )
+        self.assertEqual(replacement.status, 200)
+        self.assertNotEqual((await replacement.json())["lease"], old_lease)
+        self.assertEqual(self.serial.releases, 1)
+        self.assertEqual(self.video.mode_id, "720p20")
+
+    async def test_stale_release_cannot_restore_or_release_a_newer_owner(self):
+        claimed = await self.client.post(
+            "/api/v1/control/claim",
+            json={
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 1,
+            },
+            headers=self.auth,
+        )
+        old_lease = (await claimed.json())["lease"]
+        first_release = await self.client.post(
+            "/api/v1/control/release",
+            json={},
+            headers={**self.auth, "X-NOOB-Lease": old_lease},
+        )
+        self.assertEqual(first_release.status, 200)
+        new_lease = await self.claim()
+
+        stale = await self.client.post(
+            "/api/v1/control/release",
+            json={},
+            headers={**self.auth, "X-NOOB-Lease": old_lease},
+        )
+        self.assertEqual(stale.status, 409)
+        await self.runtime.lease.validate(new_lease)
+        self.assertEqual(self.video.mode_id, "720p20")
+        self.assertEqual(self.serial.releases, 1)
 
     async def test_local_console_token_is_strictly_scoped(self):
         local_input = FakeLocalInput()
@@ -869,6 +1205,465 @@ class GatewayAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(claim.status, 200)
         finally:
             await client.close()
+
+    async def test_duplicate_legacy_arm_does_not_wait_on_idle_release_event_lock(self):
+        class ArmedLocalInput(FakeLocalInput):
+            def __init__(self):
+                super().__init__()
+                self.armed = True
+                self.arm_called = False
+
+            async def arm(self):
+                self.arm_called = True
+                await asyncio.Event().wait()
+
+        local_input = ArmedLocalInput()
+        app = create_app(
+            GatewayConfig(local_input=LocalInputConfig(enabled=True)),
+            token=TOKEN,
+            serial_link=FakeSerial(),
+            video=FakeVideo(),
+            local_input=local_input,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await asyncio.wait_for(app[RUNTIME_KEY].arm_local_input(), timeout=0.1)
+            self.assertFalse(local_input.arm_called)
+            self.assertFalse(app[RUNTIME_KEY].control_gate.locked())
+        finally:
+            await client.close()
+
+    async def test_legacy_arm_never_holds_control_gate_while_waiting_for_evdev(self):
+        class GatedLocalInput(FakeLocalInput):
+            def __init__(self):
+                super().__init__()
+                self.arm_started = asyncio.Event()
+                self.arm_gate = asyncio.Event()
+
+            async def arm(self):
+                self.arm_started.set()
+                await self.arm_gate.wait()
+                self.armed = True
+
+        local_input = GatedLocalInput()
+        app = create_app(
+            GatewayConfig(local_input=LocalInputConfig(enabled=True)),
+            token=TOKEN,
+            serial_link=FakeSerial(),
+            video=FakeVideo(),
+            local_input=local_input,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        runtime = app[RUNTIME_KEY]
+        try:
+            arm = asyncio.create_task(runtime.arm_local_input())
+            await asyncio.wait_for(local_input.arm_started.wait(), timeout=1)
+            self.assertFalse(runtime.control_gate.locked())
+            local_input.arm_gate.set()
+            await asyncio.wait_for(arm, timeout=1)
+            self.assertTrue(local_input.armed)
+            self.assertFalse(runtime._video_switching)
+        finally:
+            await client.close()
+
+    async def test_legacy_arm_rejects_when_immediate_event_disarms_grab(self):
+        class EventDuringArmLocalInput(FakeLocalInput):
+            def __init__(self):
+                super().__init__()
+                self.runtime = None
+                self.event_accepted = None
+
+            async def arm(self):
+                self.armed = True
+                self.event_accepted = await self.runtime.submit_local_input(
+                    {"op": "mouse_move", "dx": 1, "dy": 0, "wheel": 0}
+                )
+                if not self.event_accepted:
+                    # Match LocalInputManager's fail-closed response when an
+                    # event cannot cross the public submit boundary.
+                    self.armed = False
+
+        local_input = EventDuringArmLocalInput()
+        app = create_app(
+            GatewayConfig(local_input=LocalInputConfig(enabled=True)),
+            token=TOKEN,
+            serial_link=FakeSerial(),
+            video=FakeVideo(),
+            local_input=local_input,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        runtime = app[RUNTIME_KEY]
+        local_input.runtime = runtime
+        try:
+            with self.assertRaises(ControlTransitionInvalidated):
+                await asyncio.wait_for(runtime.arm_local_input(), timeout=1)
+            self.assertFalse(local_input.event_accepted)
+            self.assertFalse(local_input.armed)
+            self.assertFalse(local_input.status["exclusive_grab"])
+            self.assertFalse(runtime._video_switching)
+            self.assertFalse(runtime.control_gate.locked())
+        finally:
+            await client.close()
+
+    async def test_local_control_mode_arm_idle_release_and_terminal_restore(self):
+        local_input = FakeLocalInput()
+        serial = FakeSerial()
+        video = FakeVideo()
+        app = create_app(
+            GatewayConfig(local_input=LocalInputConfig(enabled=True)),
+            token=TOKEN,
+            serial_link=serial,
+            video=video,
+            local_input=local_input,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        runtime = app[RUNTIME_KEY]
+        try:
+            armed = await client.post(
+                "/api/v1/local-input/arm",
+                json={
+                    "control_mode_id": "720p60-control",
+                    "expected_video_generation": 1,
+                },
+                headers=self.auth,
+            )
+            self.assertEqual(armed.status, 200)
+            armed_payload = await armed.json()
+            self.assertTrue(armed_payload["local_input"]["armed"])
+            self.assertEqual(
+                armed_payload["video"]["active_mode_id"], "720p60-control"
+            )
+            self.assertEqual(armed_payload["control_mode"]["owner"], "local")
+            arm_id = runtime._local_control_arm_id
+            self.assertIsInstance(arm_id, str)
+            self.assertEqual(runtime._control_video_restore.owner_id, arm_id)
+
+            accepted = await runtime.submit_local_input(
+                {"op": "mouse_move", "dx": 1, "dy": 0, "wheel": 0}
+            )
+            self.assertTrue(accepted)
+            self.assertTrue(await runtime.release_local_input())
+            self.assertTrue(local_input.armed)
+            self.assertEqual(video.mode_id, "720p60-control")
+            self.assertEqual(runtime._local_control_arm_id, arm_id)
+            self.assertIsNotNone(runtime._control_video_restore)
+
+            disarmed = await client.post(
+                "/api/v1/local-input/disarm", json={}, headers=self.auth
+            )
+            self.assertEqual(disarmed.status, 200)
+            payload = await disarmed.json()
+            self.assertFalse(payload["local_input"]["armed"])
+            self.assertEqual(payload["control_mode"]["restore_state"], "restored")
+            self.assertEqual(payload["video"]["active_mode_id"], "720p20")
+            self.assertEqual(serial.releases, 2)
+            self.assertIsNone(runtime._local_control_arm_id)
+            self.assertIsNone(runtime._control_video_restore)
+        finally:
+            await client.close()
+
+    async def test_local_control_restore_failure_is_typed_after_hid_release(self):
+        local_input = FakeLocalInput()
+        serial = FakeSerial()
+        video = FakeVideo()
+        app = create_app(
+            GatewayConfig(local_input=LocalInputConfig(enabled=True)),
+            token=TOKEN,
+            serial_link=serial,
+            video=video,
+            local_input=local_input,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            armed = await client.post(
+                "/api/v1/local-input/arm",
+                json={
+                    "control_mode_id": "720p60-control",
+                    "expected_video_generation": 1,
+                },
+                headers=self.auth,
+            )
+            self.assertEqual(armed.status, 200)
+            video.restore_error = VideoSwitchFailed(
+                "video_mode_rollback_failed", rolled_back=False
+            )
+            disarmed = await client.post(
+                "/api/v1/local-input/disarm", json={}, headers=self.auth
+            )
+            self.assertEqual(disarmed.status, 200)
+            payload = await disarmed.json()
+            self.assertTrue(payload["control_mode"]["restore_state"] == "failed")
+            self.assertEqual(
+                payload["control_mode"]["error"], "video_mode_rollback_failed"
+            )
+            self.assertEqual(serial.releases, 1)
+            self.assertFalse((await app[RUNTIME_KEY].lease.snapshot()).release_required)
+        finally:
+            await client.close()
+
+    async def test_release_all_invalidates_pending_local_control_arm(self):
+        local_input = FakeLocalInput()
+        video = FakeVideo()
+        video.switch_gate = asyncio.Event()
+        app = create_app(
+            GatewayConfig(local_input=LocalInputConfig(enabled=True)),
+            token=TOKEN,
+            serial_link=FakeSerial(),
+            video=video,
+            local_input=local_input,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            entering = asyncio.create_task(
+                client.post(
+                    "/api/v1/local-input/arm",
+                    json={
+                        "control_mode_id": "720p60-control",
+                        "expected_video_generation": 1,
+                    },
+                    headers=self.auth,
+                )
+            )
+            await asyncio.wait_for(video.switch_started.wait(), timeout=1)
+            released = await client.post(
+                "/api/v1/release-all", json={}, headers=self.auth
+            )
+            self.assertEqual(released.status, 200)
+            video.switch_gate.set()
+            response = await asyncio.wait_for(entering, timeout=1)
+            self.assertEqual(response.status, 409)
+            self.assertEqual((await response.json())["error"], "control_claim_cancelled")
+            self.assertFalse(local_input.armed)
+            self.assertEqual(video.mode_id, "720p20")
+            self.assertIsNone(app[RUNTIME_KEY]._local_control_arm_id)
+        finally:
+            await client.close()
+
+    async def test_control_claim_cancellation_completes_rollback_and_unsticks_gate(self):
+        self.video.switch_gate = asyncio.Event()
+        claim = asyncio.create_task(
+            self.runtime.claim_control_mode("720p60-control", 1)
+        )
+        await asyncio.wait_for(self.video.switch_started.wait(), timeout=1)
+        await self.runtime.control_gate.acquire()
+        self.video.switch_gate.set()
+        await asyncio.sleep(0)
+        claim.cancel()
+        self.runtime.control_gate.release()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(claim, timeout=1)
+        self.assertFalse(self.runtime._video_switching)
+        self.assertEqual(self.video.mode_id, "720p20")
+        self.assertFalse((await self.runtime.lease.snapshot()).active)
+
+        # A later owner is not stranded behind the cancelled request.
+        response = await self.client.post(
+            "/api/v1/control/claim", json={}, headers=self.auth
+        )
+        self.assertEqual(response.status, 200)
+
+    async def test_local_arm_cancellation_disarms_and_completes_rollback(self):
+        local_input = FakeLocalInput()
+        video = FakeVideo()
+        video.switch_gate = asyncio.Event()
+        app = create_app(
+            GatewayConfig(local_input=LocalInputConfig(enabled=True)),
+            token=TOKEN,
+            serial_link=FakeSerial(),
+            video=video,
+            local_input=local_input,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        runtime = app[RUNTIME_KEY]
+        try:
+            arm = asyncio.create_task(
+                runtime.arm_local_control_mode("720p60-control", 1)
+            )
+            await asyncio.wait_for(video.switch_started.wait(), timeout=1)
+            await runtime.control_gate.acquire()
+            video.switch_gate.set()
+            await asyncio.sleep(0)
+            arm.cancel()
+            runtime.control_gate.release()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(arm, timeout=1)
+            self.assertFalse(runtime._video_switching)
+            self.assertFalse(local_input.armed)
+            self.assertEqual(video.mode_id, "720p20")
+            self.assertIsNone(runtime._local_control_arm_id)
+            self.assertIsNone(runtime._control_video_restore)
+        finally:
+            await client.close()
+
+    async def test_local_arm_cancellation_after_grab_cannot_leave_a_late_arm(self):
+        class GatedArmLocalInput(FakeLocalInput):
+            def __init__(self):
+                super().__init__()
+                self.arm_started = asyncio.Event()
+                self.arm_gate = asyncio.Event()
+
+            async def arm(self):
+                self.arm_started.set()
+                await self.arm_gate.wait()
+                self.armed = True
+
+        local_input = GatedArmLocalInput()
+        serial = FakeSerial()
+        video = FakeVideo()
+        app = create_app(
+            GatewayConfig(local_input=LocalInputConfig(enabled=True)),
+            token=TOKEN,
+            serial_link=serial,
+            video=video,
+            local_input=local_input,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        runtime = app[RUNTIME_KEY]
+        try:
+            arm = asyncio.create_task(
+                runtime.arm_local_control_mode("720p60-control", 1)
+            )
+            await asyncio.wait_for(local_input.arm_started.wait(), timeout=1)
+            arm.cancel()
+            local_input.arm_gate.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(arm, timeout=1)
+
+            self.assertFalse(local_input.armed)
+            self.assertEqual(serial.releases, 1)
+            self.assertEqual(video.mode_id, "720p20")
+            self.assertFalse(runtime._video_switching)
+            self.assertIsNone(runtime._local_control_arm_id)
+            self.assertIsNone(runtime._control_video_restore)
+        finally:
+            await client.close()
+
+    async def test_cancelled_local_disarm_finishes_hid_release_and_restore(self):
+        local_input = FakeLocalInput()
+        serial = FakeSerial()
+        serial.release_gate = asyncio.Event()
+        video = FakeVideo()
+        app = create_app(
+            GatewayConfig(local_input=LocalInputConfig(enabled=True)),
+            token=TOKEN,
+            serial_link=serial,
+            video=video,
+            local_input=local_input,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        runtime = app[RUNTIME_KEY]
+        try:
+            await runtime.arm_local_control_mode("720p60-control", 1)
+            disarm = asyncio.create_task(
+                runtime.disarm_local_input(reason="operator")
+            )
+            await asyncio.wait_for(serial.release_started.wait(), timeout=1)
+            disarm.cancel()
+            serial.release_gate.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(disarm, timeout=1)
+
+            self.assertFalse(local_input.armed)
+            self.assertEqual(serial.releases, 1)
+            self.assertEqual(video.mode_id, "720p20")
+            self.assertFalse(runtime._video_switching)
+            self.assertIsNone(runtime._local_control_arm_id)
+            self.assertIsNone(runtime._control_video_restore)
+        finally:
+            await client.close()
+
+    async def test_stale_local_release_callback_cannot_consume_newer_arm_identity(self):
+        local_input = FakeLocalInput()
+        video = FakeVideo()
+        app = create_app(
+            GatewayConfig(local_input=LocalInputConfig(enabled=True)),
+            token=TOKEN,
+            serial_link=FakeSerial(),
+            video=video,
+            local_input=local_input,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        runtime = app[RUNTIME_KEY]
+        try:
+            await runtime.arm_local_control_mode("720p60-control", 1)
+            original_arm_id = runtime._local_control_arm_id
+            runtime._local_control_arm_id = "f" * 32
+            local_input.armed = False
+
+            self.assertTrue(await runtime.release_local_input())
+            self.assertEqual(video.mode_id, "720p60-control")
+            self.assertIsNotNone(runtime._control_video_restore)
+            self.assertEqual(
+                runtime._control_video_restore.owner_id, original_arm_id
+            )
+
+            runtime._local_control_arm_id = original_arm_id
+            released, restore = await runtime.disarm_local_input(reason="cleanup")
+            self.assertTrue(released)
+            self.assertEqual(restore["restore_state"], "restored")
+        finally:
+            await client.close()
+
+    async def test_failed_compensation_blocks_claim_until_stale_restore_drains(self):
+        self.video.switch_gate = asyncio.Event()
+        entering = asyncio.create_task(
+            self.client.post(
+                "/api/v1/control/claim",
+                json={
+                    "control_mode_id": "720p60-control",
+                    "expected_video_generation": 1,
+                },
+                headers=self.auth,
+            )
+        )
+        await asyncio.wait_for(self.video.switch_started.wait(), timeout=1)
+        released = await self.client.post(
+            "/api/v1/release-all", json={}, headers=self.auth
+        )
+        self.assertEqual(released.status, 200)
+        self.video.restore_error = VideoSwitchFailed(
+            "video_mode_rollback_failed", rolled_back=False
+        )
+        self.video.switch_gate.set()
+        response = await asyncio.wait_for(entering, timeout=1)
+        self.assertEqual(response.status, 409)
+        self.assertFalse((await response.json())["rolled_back"])
+        self.assertEqual(self.runtime._control_video_restore.owner, "recovery")
+
+        retried_release = await self.client.post(
+            "/api/v1/release-all", json={}, headers=self.auth
+        )
+        self.assertEqual(retried_release.status, 200)
+        self.assertEqual(
+            (await retried_release.json())["control_mode"]["restore_state"],
+            "failed",
+        )
+        self.assertEqual(self.runtime._control_video_restore.owner, "recovery")
+
+        blocked = await self.client.post(
+            "/api/v1/control/claim", json={}, headers=self.auth
+        )
+        self.assertEqual(blocked.status, 503)
+        self.assertEqual((await blocked.json())["error"], "video_mode_rollback_failed")
+        self.assertEqual(self.runtime._control_video_restore.owner, "recovery")
+
+        self.video.restore_error = None
+        recovered = await self.client.post(
+            "/api/v1/control/claim", json={}, headers=self.auth
+        )
+        self.assertEqual(recovered.status, 200)
+        self.assertEqual(self.video.mode_id, "720p20")
+        self.assertIsNone(self.runtime._control_video_restore)
 
     async def test_one_lease_strict_input_and_emergency_release(self):
         lease = await self.claim()

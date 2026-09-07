@@ -2,7 +2,10 @@
 
 N.O.O.B (NEVER OUT OF BOUNDS) is a hardware KVM bridge. The target does not
 need network access, an agent, a driver package, or an installed application.
-It sees an ordinary USB keyboard and mouse plus its own HDMI display path.
+It sees an ordinary USB keyboard and mouse plus its own HDMI display path. The
+control path is consequently not tied to a running target OS; firmware setup,
+boot menus, recovery environments, and installers are in scope once that
+target's cold-boot behavior has been physically accepted.
 
 ```text
 Operator or agent
@@ -40,10 +43,11 @@ local-input adapter -------^ (same ControlLease and UART command path)
 3. **Serial boundary.** The gateway creates the UART session and sequence
    numbers. The Pico accepts a bounded protocol and acknowledges each command.
    Human pointer motion may enter the gateway as one tightly bounded aggregate;
-   the gateway decomposes it into no more than eight ordinary signed-byte
-   reports, writes that mouse-only burst together, and awaits every idempotent
-   ACK. Keyboard and button events remain ordering barriers and are never
-   pipelined with movement.
+   a capability-negotiated Pico path carries no more than eight ordinary
+   signed-byte movement samples under one idempotent sequence and one ACK.
+   Older firmware receives the same samples as a bounded multi-sequence burst.
+   Keyboard and button events remain ordering barriers and are never mixed into
+   a movement path.
 4. **USB boundary.** The Pico, not the gateway process, emits native USB HID.
    Its independent watchdog releases held input if the serial controller dies.
 5. **Observation boundary.** Frames are held only in memory and are not recorded
@@ -107,22 +111,47 @@ target's HDMI setting. The reference adapter cannot query HDMI DV timing or
 EDID, so automatic source matching is not claimed. A “4K” marketing label on a
 capture adapter does not establish 3840 × 2160 USB output.
 
+One validated profile may be explicitly tagged as **Control Mode**. A client
+cannot infer or invent it from dimensions or frame rate. When requested as part
+of ownership acquisition, the gateway reserves the transition, proves the
+configured format and a fresh frame, and only then issues the input lease.
+Confirmed HID release precedes restoration of the prior capture output. A
+failed release keeps the low-latency view and the release obligation latched; a
+failed video restoration never converts already-confirmed HID release into an
+input failure.
+
 ## Built-in uConsole controls
 
 Local input defaults disabled. With `[local_input].enabled = true`, an operator
-must still authenticate and explicitly arm it:
+must still authenticate and explicitly arm it. When the mode catalog exposes a
+single validated Control Mode, the arm and video transition are one exact,
+generation-checked request:
 
 ```http
 POST /api/v1/local-input/arm
 Authorization: Bearer <token>
 Content-Type: application/json
 
-{}
+{"control_mode_id":"720p60-control","expected_video_generation":12}
 ```
+
+The legacy `{}` body remains valid when no explicit Control Mode is configured.
+The gateway switches and proves the requested profile before it grabs either
+evdev device. It binds the previous profile to an internal, unguessable local
+arm-session identity, so cancellation or a concurrent global release cannot
+produce a late arm.
 
 `POST /api/v1/local-input/disarm` uses the same authentication and empty JSON
 body. `GET /api/v1/status` reports device readiness, armed/grab state, disarm
 reason, and bounded error counters; it never reports typed keys or text.
+
+The short local event lease may expire after 750 ms of idle time to clear any
+target HID state. That routine release does not end the physical arm session or
+restore the old video profile. Explicit disarm, the reserved local chord,
+device loss, failed idle release, shutdown, and global release end the arm
+session; only a confirmed Pico HID release may then restore the exact prior
+profile. A restore failure is reported separately and never re-latches input
+that was already confirmed released.
 
 Arming grabs the configured keyboard and pointer together with `EVIOCGRAB`.
 This prevents the same movement or keypress from acting on both the uConsole

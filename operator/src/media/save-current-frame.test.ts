@@ -11,6 +11,7 @@ describe("saveCurrentGatewayFrame", () => {
       bytes: JPEG,
       contentType: "image/jpeg" as const,
       sequence: null,
+      generation: null,
     }));
     const link = { href: "", download: "", click: vi.fn() };
     const revokeObjectURL = vi.fn();
@@ -42,7 +43,7 @@ describe("saveCurrentGatewayFrame", () => {
     const link = { href: "", download: "", click: vi.fn() };
     const filename = await saveCurrentGatewayFrame(
       "target",
-      async () => ({ bytes: JPEG, contentType: "image/jpeg", sequence: null }),
+      async () => ({ bytes: JPEG, contentType: "image/jpeg", sequence: null, generation: null }),
       {
         createObjectURL: () => "blob:noob-target",
         revokeObjectURL: vi.fn(),

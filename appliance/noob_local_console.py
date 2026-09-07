@@ -516,6 +516,7 @@ class VideoMode:
     pixel_format: str
     max_frame_bytes: int
     validated: bool
+    control_mode: bool = False
 
     @property
     def display_label(self) -> str:
@@ -528,6 +529,28 @@ class VideoModeCatalog:
     active_mode_id: str | None
     state: str
     modes: tuple[VideoMode, ...]
+
+
+IDLE_FRAME_INTERVAL = 0.12
+ACTIVE_TARGET_FRAME_INTERVAL = 0.016
+IDLE_UI_DRAIN_MS = 40
+ACTIVE_UI_DRAIN_MS = 16
+
+
+def target_control_active(state: ViewState | None) -> bool:
+    return bool(state and (state.local_armed or state.control_active))
+
+
+def frame_poll_interval(state: ViewState | None, source: str) -> float:
+    # Environment-camera traffic retains its bounded economical cadence.  The
+    # fast path is only for the target HDMI view while someone owns target HID.
+    if source == "target" and target_control_active(state):
+        return ACTIVE_TARGET_FRAME_INTERVAL
+    return IDLE_FRAME_INTERVAL
+
+
+def ui_drain_delay_ms(state: ViewState | None) -> int:
+    return ACTIVE_UI_DRAIN_MS if target_control_active(state) else IDLE_UI_DRAIN_MS
 
 
 def _signal_from_payload(value: Any) -> tuple[int, int, int | float, str] | None:
@@ -1281,6 +1304,7 @@ def video_modes_from_payload(payload: Any) -> VideoModeCatalog:
         pixel_format = item.get("pixel_format")
         max_frame_bytes = item.get("max_frame_bytes")
         validated = item.get("validated")
+        control_mode = item.get("control_mode", False)
         if (
             not isinstance(mode_id, str)
             or MODE_ID.fullmatch(mode_id) is None
@@ -1301,6 +1325,7 @@ def video_modes_from_payload(payload: Any) -> VideoModeCatalog:
             or not isinstance(max_frame_bytes, int)
             or not 64 * 1024 <= max_frame_bytes <= MAX_FRAME_RESPONSE_BYTES
             or validated is not True
+            or not isinstance(control_mode, bool)
         ):
             raise LocalConsoleError("video_modes_unavailable")
         seen.add(mode_id)
@@ -1314,6 +1339,7 @@ def video_modes_from_payload(payload: Any) -> VideoModeCatalog:
                 pixel_format,
                 max_frame_bytes,
                 True,
+                control_mode,
             )
         )
     return VideoModeCatalog(generation, active_mode_id, state, tuple(modes))
@@ -1641,10 +1667,74 @@ class GatewayClient:
             # checked.  Never replay an ambiguous POST from the client.
             raise LocalConsoleError("video_mode_unconfirmed") from exc
 
-    def arm(self) -> ViewState:
+    def arm(
+        self,
+        control_mode_id: str | None = None,
+        expected_video_generation: int | None = None,
+    ) -> ViewState:
+        if (control_mode_id is None) != (expected_video_generation is None):
+            raise LocalConsoleError("invalid_control_mode_request")
+        if control_mode_id is not None:
+            if (
+                MODE_ID.fullmatch(control_mode_id) is None
+                or isinstance(expected_video_generation, bool)
+                or not isinstance(expected_video_generation, int)
+                or expected_video_generation < 0
+            ):
+                raise LocalConsoleError("invalid_control_mode_request")
+            body = json.dumps(
+                {
+                    "control_mode_id": control_mode_id,
+                    "expected_video_generation": expected_video_generation,
+                },
+                separators=(",", ":"),
+            ).encode("ascii")
+        else:
+            body = b"{}"
         try:
-            self._post_empty("/api/v1/local-input/arm")
-            return self.status()
+            if control_mode_id is None:
+                self._post_empty("/api/v1/local-input/arm")
+            else:
+                raw = self._request(
+                    "/api/v1/local-input/arm",
+                    method="POST",
+                    body=body,
+                    max_bytes=65536,
+                    timeout=VIDEO_MODE_REQUEST_TIMEOUT,
+                )
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except (UnicodeError, ValueError) as response_error:
+                    raise LocalConsoleError("arm_unconfirmed") from response_error
+                local = payload.get("local_input") if isinstance(payload, dict) else None
+                video = payload.get("video") if isinstance(payload, dict) else None
+                control = payload.get("control_mode") if isinstance(payload, dict) else None
+                generation = video.get("generation") if isinstance(video, dict) else None
+                if (
+                    not isinstance(payload, dict)
+                    or payload.get("ok") is not True
+                    or not isinstance(local, dict)
+                    or local.get("armed") is not True
+                    or local.get("exclusive_grab") is not True
+                    or not isinstance(video, dict)
+                    or video.get("active_mode_id") != control_mode_id
+                    or isinstance(generation, bool)
+                    or not isinstance(generation, int)
+                    or generation < 0
+                    or not isinstance(control, dict)
+                    or control.get("active") is not True
+                    or control.get("owner") != "local"
+                ):
+                    raise LocalConsoleError("arm_unconfirmed")
+            state = self.status()
+            if control_mode_id is not None and (
+                not state.local_armed
+                or not state.exclusive_grab
+                or state.active_mode_id != control_mode_id
+                or state.video_generation < generation
+            ):
+                raise LocalConsoleError("arm_unconfirmed")
+            return state
         except LocalConsoleError as exc:
             # A lost POST response or failed follow-up status request can leave
             # the physical devices armed even though the UI saw an error.
@@ -1671,7 +1761,8 @@ class GatewayClient:
 
 
 class NoobLocalConsole:
-    FRAME_INTERVAL = 0.12
+    FRAME_INTERVAL = IDLE_FRAME_INTERVAL
+    ACTIVE_FRAME_INTERVAL = ACTIVE_TARGET_FRAME_INTERVAL
     STATUS_INTERVAL = 0.8
 
     def __init__(self, root: tk.Tk, client: GatewayClient) -> None:
@@ -1717,7 +1808,7 @@ class NoobLocalConsole:
 
         self._configure_window()
         self._build_ui()
-        self.root.after(40, self._drain_events)
+        self.root.after(IDLE_UI_DRAIN_MS, self._drain_events)
         threading.Thread(target=self._poll_loop, daemon=True, name="noob-local-poll").start()
 
     def _configure_window(self) -> None:
@@ -2172,7 +2263,9 @@ class NoobLocalConsole:
                         "environment_camera_unavailable",
                     }:
                         self._offer(("error", exc.code))
-            self.stop_event.wait(self.FRAME_INTERVAL)
+            self.stop_event.wait(
+                frame_poll_interval(self.current_state, self.source)
+            )
 
     def _drain_events(self) -> None:
         if self.stop_event.is_set():
@@ -2370,7 +2463,7 @@ class NoobLocalConsole:
             ):
                 self._apply_frame(source, data)
         self._set_buttons()
-        self.root.after(40, self._drain_events)
+        self.root.after(ui_drain_delay_ms(self.current_state), self._drain_events)
 
     def _apply_frame(self, source_name: str, data: bytes) -> None:
         try:
@@ -2696,6 +2789,7 @@ class NoobLocalConsole:
             "local_input_unavailable": "The uConsole keyboard or trackball is unavailable.",
             "local_input_disabled": "Appliance-local input is disabled in gateway configuration.",
             "arm_unconfirmed": "Arming was not confirmed; a fail-safe local disarm was requested.",
+            "invalid_control_mode_request": "The local Control Mode request was rejected before sending.",
             "release_unconfirmed": "The gateway could not confirm that input was released.",
             "video_modes_unavailable": "Capture-output profiles are unavailable.",
             "invalid_video_mode_request": "The capture-output request was rejected locally.",
@@ -2869,9 +2963,23 @@ class NoobLocalConsole:
         self.action_inflight = True
         self._set_buttons()
 
+        arm_mode = next(
+            (mode for mode in self.video_modes if mode.control_mode), None
+        )
+        arm_generation = (
+            self.current_state.video_generation
+            if self.current_state is not None
+            else None
+        )
+
         def run() -> None:
             try:
-                action = self.client.arm if name == "arm" else self.client.disarm
+                if name == "arm" and arm_mode is not None and arm_generation is not None:
+                    action = lambda: self.client.arm(
+                        arm_mode.mode_id, arm_generation
+                    )
+                else:
+                    action = self.client.arm if name == "arm" else self.client.disarm
                 result = self.action_gate.run(action)
                 if result is not None:
                     self._offer(("action", result))

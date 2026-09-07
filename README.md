@@ -47,6 +47,10 @@ enough that “remote keyboard” never quietly becomes “remote shell.”
   actually negotiated dimensions separately.
 - **Drive native USB HID.** Type text, send bounded key combinations, move the
   pointer, and preserve true button down/up behavior for click, hold, and drag.
+- **Reach the machine before its OS.** The target sees HDMI plus an ordinary
+  USB keyboard and mouse, so the same bounded console path is designed for
+  firmware setup, boot menus, recovery environments, and installers. Each
+  target family still requires an explicit cold-boot acceptance test.
 - **Work from the appliance.** Explicitly arm the uConsole keyboard and
   trackball as an exclusive local controller; left and right buttons retain
   their native identities and the ball press remains middle-click.
@@ -116,6 +120,13 @@ fresh-frame identity checks at 1280×720/20, 1280×720/30, 1920×1080/30,
 they do not prove that the target's HDMI source is using the same timing, and
 the higher modes still require the closed-case soak described in
 [Acceptance](docs/acceptance.md).
+
+The same appliance has also sustained 1280×720 MJPEG at 60 fps with two V4L2
+MMAP buffers. N.O.O.B. exposes that separately as **Control Mode**: acquiring
+control can transactionally enter the low-latency profile, and confirmed HID
+release restores the operator's previous capture output. This improves capture
+cadence without pretending that a raw frame-rate test is a glass-to-glass
+latency measurement.
 
 ## Current reference hardware
 
@@ -285,7 +296,7 @@ MacBook target:
 | Local controls | uConsole keyboard and trackball forwarded through the shared lease; native left, right, and middle mapping retained |
 | Desktop operator | Live Electron view, authenticated ownership, safe release, and automatic stream recovery after a gateway restart |
 | Agent path | Bounded API opened Chrome, created a tab, navigated to YouTube, and was verified through a fresh capture frame |
-| Automated checks | 217 Python gateway/Pico/camera tests (plus 66 subtests), 146 Electron tests across 24 files, and 65 agent-plugin tests across 11 files passing; Electron lint/build/package verification, plugin typecheck/build, lock checks, and both npm dependency audits clean |
+| Automated checks | 258 Python gateway/Pico/camera tests (plus 83 subtests; one optional test skipped), 169 Electron tests across 25 files, and 65 agent-plugin tests across 11 files passing; Electron lint/build/package verification, plugin typecheck/build, lock checks, and both npm dependency audits clean |
 
 This is a working prototype, not a certification claim. The full reboot and
 failure-injection matrix in [Acceptance](docs/acceptance.md) remains the bar for

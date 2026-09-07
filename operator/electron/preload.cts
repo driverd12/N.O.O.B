@@ -1,5 +1,9 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { GatewayInputCommand, NoobBridge } from "../shared/gateway-contract.js";
+import type {
+  GatewayClaimOptions,
+  GatewayInputCommand,
+  NoobBridge,
+} from "../shared/gateway-contract.js";
 
 const bridge: NoobBridge = {
   getConfig: () => ipcRenderer.invoke("noob:get-config"),
@@ -17,7 +21,7 @@ const bridge: NoobBridge = {
   getVideoModes: () => ipcRenderer.invoke("noob:video-modes"),
   setVideoMode: (modeId: string, expectedGeneration: number) =>
     ipcRenderer.invoke("noob:video-mode-set", modeId, expectedGeneration),
-  claimControl: () => ipcRenderer.invoke("noob:claim"),
+  claimControl: (options?: GatewayClaimOptions) => ipcRenderer.invoke("noob:claim", options),
   renewControl: () => ipcRenderer.invoke("noob:renew"),
   releaseControl: () => ipcRenderer.invoke("noob:release"),
   sendInput: (command: GatewayInputCommand) => ipcRenderer.invoke("noob:input", command),

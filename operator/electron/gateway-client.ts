@@ -6,7 +6,9 @@ import type {
   EnvironmentCameraStateResult,
   EnvironmentCameraStopResult,
   FrameResult,
+  GatewayClaimOptions,
   GatewayClaimResult,
+  GatewayControlModeState,
   GatewayInputCommand,
   GatewayLocalInputResult,
   GatewayOperationResult,
@@ -24,6 +26,75 @@ const VIDEO_MODE_REQUEST_TIMEOUT_MS = 65_000;
 const MEDIA_ID_PATTERN = /^m_[0-9a-f]{32}$/;
 const CAMERA_JOB_ID_PATTERN = /^j_[0-9a-f]{32}$/;
 const CAMERA_CURSOR_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const VIDEO_MODE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const FRAME_HEADER_PATTERN = /^(0|[1-9][0-9]{0,9})$/;
+
+interface GatewayControlModeWireState {
+  active: boolean;
+  restore_mode_id: string | null;
+  restore_state?: "not_requested" | "restored" | "failed";
+  error?: string;
+}
+
+interface GatewayClaimWireResult {
+  ok: true;
+  lease: string;
+  ttl_ms: number;
+  video?: GatewayStatus["video"];
+  control_mode?: GatewayControlModeWireState;
+}
+
+interface GatewayOperationWireResult {
+  ok: true;
+  released?: boolean;
+  result?: unknown;
+  video?: GatewayStatus["video"];
+  control_mode?: GatewayControlModeWireState;
+}
+
+function normalizeControlModeState(
+  value: GatewayControlModeWireState | undefined,
+): GatewayControlModeState | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value.active !== "boolean" ||
+    (value.restore_mode_id !== null && !VIDEO_MODE_ID_PATTERN.test(value.restore_mode_id)) ||
+    (value.restore_state !== undefined &&
+      !["not_requested", "restored", "failed"].includes(value.restore_state)) ||
+    (value.error !== undefined && !/^[a-z0-9_]{3,80}$/.test(value.error))
+  ) {
+    throw new GatewayClientError("invalid_control_mode_response");
+  }
+  return {
+    active: value.active,
+    restoreModeId: value.restore_mode_id,
+    restoreState: value.restore_state,
+    error: value.error,
+  };
+}
+
+function normalizeOperationResult(payload: GatewayOperationWireResult): GatewayOperationResult {
+  return {
+    ok: true,
+    released: payload.released,
+    result: payload.result,
+    video: payload.video,
+    controlMode: normalizeControlModeState(payload.control_mode),
+  };
+}
+
+function optionalFrameHeader(response: Response, name: string): number | null {
+  const raw = response.headers.get(name);
+  if (raw === null) return null;
+  if (!FRAME_HEADER_PATTERN.test(raw)) {
+    throw new GatewayClientError("invalid_frame_metadata", response.status);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new GatewayClientError("invalid_frame_metadata", response.status);
+  }
+  return value;
+}
 
 export class GatewayClientError extends Error {
   readonly publicError: PublicGatewayError;
@@ -108,7 +179,13 @@ export class GatewayClient {
     return {
       bytes: new Uint8Array(await response.arrayBuffer()),
       contentType: "image/jpeg",
-      sequence: response.headers.get("x-noob-frame-sequence"),
+      sequence: optionalFrameHeader(response, "x-noob-frame-sequence"),
+      generation: optionalFrameHeader(
+        response,
+        source === "target"
+          ? "x-noob-video-generation"
+          : "x-noob-environment-generation",
+      ),
     };
   }
 
@@ -120,7 +197,7 @@ export class GatewayClient {
     modeId: string,
     expectedGeneration: number,
   ): Promise<GatewayVideoModeChangeResult> {
-    if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(modeId) || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) {
+    if (!VIDEO_MODE_ID_PATTERN.test(modeId) || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) {
       throw new GatewayClientError("invalid_video_mode_request");
     }
     return this.json<GatewayVideoModeChangeResult>(
@@ -215,16 +292,36 @@ export class GatewayClient {
     );
   }
 
-  async claim(): Promise<GatewayClaimResult> {
-    const payload = await this.json<{ ok: true; lease: string; ttl_ms: number }>(
+  async claim(options?: GatewayClaimOptions): Promise<GatewayClaimResult> {
+    if (options !== undefined && (
+      !VIDEO_MODE_ID_PATTERN.test(options.controlModeId) ||
+      !Number.isSafeInteger(options.expectedVideoGeneration) ||
+      options.expectedVideoGeneration < 0
+    )) {
+      throw new GatewayClientError("invalid_control_mode_request");
+    }
+    const request = options === undefined
+      ? {}
+      : {
+          control_mode_id: options.controlModeId,
+          expected_video_generation: options.expectedVideoGeneration,
+        };
+    const payload = await this.json<GatewayClaimWireResult>(
       "/api/v1/control/claim",
-      this.jsonRequest(),
+      this.jsonRequest(request),
+      options === undefined ? REQUEST_TIMEOUT_MS : VIDEO_MODE_REQUEST_TIMEOUT_MS,
+      options === undefined ? "gateway_unreachable" : "control_claim_unconfirmed",
     );
     if (!LEASE_PATTERN.test(payload.lease) || !Number.isFinite(payload.ttl_ms)) {
       throw new GatewayClientError("invalid_claim_response");
     }
     this.lease = payload.lease;
-    return { ok: true, ttlMs: payload.ttl_ms };
+    return {
+      ok: true,
+      ttlMs: payload.ttl_ms,
+      video: payload.video,
+      controlMode: normalizeControlModeState(payload.control_mode),
+    };
   }
 
   async renew(): Promise<GatewayClaimResult> {
@@ -236,14 +333,16 @@ export class GatewayClient {
   }
 
   async release(): Promise<GatewayOperationResult> {
-    try {
-      return await this.leaseJson<GatewayOperationResult>(
-        "/api/v1/control/release",
-        this.jsonRequest(),
-      );
-    } finally {
-      this.lease = null;
+    const payload = await this.leaseJson<GatewayOperationWireResult>(
+      "/api/v1/control/release",
+      this.jsonRequest(),
+    );
+    const result = normalizeOperationResult(payload);
+    if (payload.ok !== true || result.released !== true || result.controlMode?.active === true) {
+      throw new GatewayClientError("invalid_release_response");
     }
+    this.lease = null;
+    return result;
   }
 
   async input(command: GatewayInputCommand): Promise<GatewayOperationResult> {
@@ -254,14 +353,16 @@ export class GatewayClient {
   }
 
   async releaseAll(): Promise<GatewayOperationResult> {
-    try {
-      return await this.json<GatewayOperationResult>(
-        "/api/v1/release-all",
-        this.jsonRequest(),
-      );
-    } finally {
-      this.lease = null;
+    const payload = await this.json<GatewayOperationWireResult>(
+      "/api/v1/release-all",
+      this.jsonRequest(),
+    );
+    const result = normalizeOperationResult(payload);
+    if (payload.ok !== true || result.released !== true || result.controlMode?.active === true) {
+      throw new GatewayClientError("invalid_release_response");
     }
+    this.lease = null;
+    return result;
   }
 
   async armLocalInput(): Promise<GatewayLocalInputResult> {

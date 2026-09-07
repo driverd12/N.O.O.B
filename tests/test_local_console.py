@@ -494,6 +494,45 @@ class LocalConsoleContractTests(unittest.TestCase):
         self.assertGreaterEqual(MODULE.MAX_FRAME_RESPONSE_BYTES, 8_294_400)
         self.assertLessEqual(MODULE.MAX_FRAME_RESPONSE_BYTES, 16 * 1024 * 1024)
 
+    def test_target_view_uses_active_control_cadence_without_accelerating_camera(self):
+        idle = mock.Mock(local_armed=False, control_active=False)
+        local = mock.Mock(local_armed=True, control_active=True)
+        remote = mock.Mock(local_armed=False, control_active=True)
+
+        self.assertEqual(
+            MODULE.frame_poll_interval(idle, "target"),
+            MODULE.IDLE_FRAME_INTERVAL,
+        )
+        for state in (local, remote):
+            with self.subTest(state=state):
+                self.assertEqual(
+                    MODULE.frame_poll_interval(state, "target"),
+                    MODULE.ACTIVE_TARGET_FRAME_INTERVAL,
+                )
+                self.assertEqual(
+                    MODULE.ui_drain_delay_ms(state), MODULE.ACTIVE_UI_DRAIN_MS
+                )
+                self.assertEqual(
+                    MODULE.frame_poll_interval(state, "environment"),
+                    MODULE.IDLE_FRAME_INTERVAL,
+                )
+        self.assertEqual(MODULE.ui_drain_delay_ms(idle), MODULE.IDLE_UI_DRAIN_MS)
+        self.assertEqual(MODULE.frame_poll_interval(None, "target"), 0.12)
+        self.assertEqual(MODULE.ui_drain_delay_ms(None), 40)
+
+    def test_frame_offer_is_bounded_latest_only_replacement(self):
+        console = MODULE.NoobLocalConsole.__new__(MODULE.NoobLocalConsole)
+        console.stop_event = threading.Event()
+        console.events = queue.Queue(maxsize=2)
+        console.frame_lock = threading.Lock()
+        console.latest_frame = None
+
+        console._offer(("frame", ("target", b"older")))
+        console._offer(("frame", ("target", b"newest")))
+
+        self.assertEqual(console.latest_frame, ("target", b"newest"))
+        self.assertTrue(console.events.empty())
+
     def test_status_pressure_never_evicts_action_result(self):
         console = MODULE.NoobLocalConsole.__new__(MODULE.NoobLocalConsole)
         console.stop_event = threading.Event()
@@ -525,12 +564,19 @@ class LocalConsoleContractTests(unittest.TestCase):
                     "pixel_format": "MJPG",
                     "max_frame_bytes": 1_843_200,
                     "validated": True,
+                    "control_mode": True,
                 }
             ],
         }
         catalog = MODULE.video_modes_from_payload(payload)
         self.assertEqual(catalog.active_mode_id, "720p20")
         self.assertEqual(catalog.modes[0].display_label, "Balanced · 1280×720 @ 20")
+        self.assertTrue(catalog.modes[0].control_mode)
+
+        payload["modes"][0]["control_mode"] = "yes"
+        with self.assertRaises(MODULE.LocalConsoleError):
+            MODULE.video_modes_from_payload(payload)
+        payload["modes"][0]["control_mode"] = True
 
         payload["modes"][0]["validated"] = False
         with self.assertRaises(MODULE.LocalConsoleError):
@@ -586,6 +632,90 @@ class LocalConsoleContractTests(unittest.TestCase):
         with self.assertRaises(MODULE.LocalConsoleError):
             client.set_video_mode("../unsafe", 8)
         self.assertEqual(len(client.calls), 1)
+
+    def test_local_arm_uses_exact_control_mode_generation_once(self):
+        expected_state = mock.Mock(
+            local_armed=True,
+            exclusive_grab=True,
+            active_mode_id="720p60-control",
+            video_generation=10,
+        )
+
+        class ArmClient(MODULE.GatewayClient):
+            def __init__(self):
+                self.calls = []
+
+            def _request(self, path, **kwargs):
+                self.calls.append((path, kwargs))
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "local_input": {"armed": True, "exclusive_grab": True},
+                        "video": {
+                            "generation": 10,
+                            "active_mode_id": "720p60-control",
+                        },
+                        "control_mode": {"active": True, "owner": "local"},
+                    }
+                ).encode("ascii")
+
+            def status(self):
+                return expected_state
+
+        client = ArmClient()
+        self.assertIs(client.arm("720p60-control", 9), expected_state)
+        self.assertEqual(len(client.calls), 1)
+        path, kwargs = client.calls[0]
+        self.assertEqual(path, "/api/v1/local-input/arm")
+        self.assertEqual(kwargs["method"], "POST")
+        self.assertGreaterEqual(kwargs["timeout"], 60.0)
+        self.assertEqual(
+            json.loads(kwargs["body"]),
+            {
+                "control_mode_id": "720p60-control",
+                "expected_video_generation": 9,
+            },
+        )
+
+        for mode_id, generation in ((None, 9), ("720p60-control", None), ("../bad", 9)):
+            with self.subTest(mode_id=mode_id, generation=generation):
+                with self.assertRaisesRegex(
+                    MODULE.LocalConsoleError, "invalid_control_mode_request"
+                ):
+                    client.arm(mode_id, generation)
+        self.assertEqual(len(client.calls), 1)
+
+    def test_local_control_arm_reconciles_a_contradictory_response(self):
+        class ContradictoryClient(MODULE.GatewayClient):
+            def __init__(self):
+                self.calls = []
+
+            def _request(self, path, **_kwargs):
+                self.calls.append(path)
+                if path == "/api/v1/local-input/disarm":
+                    return b'{"ok":true}'
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "local_input": {"armed": True, "exclusive_grab": True},
+                        "video": {
+                            "generation": 10,
+                            "active_mode_id": "720p20",
+                        },
+                        "control_mode": {"active": True, "owner": "local"},
+                    }
+                ).encode("ascii")
+
+            def status(self):
+                raise AssertionError("contradictory arm must fail before status")
+
+        client = ContradictoryClient()
+        with self.assertRaisesRegex(MODULE.LocalConsoleError, "arm_unconfirmed"):
+            client.arm("720p60-control", 9)
+        self.assertEqual(
+            client.calls,
+            ["/api/v1/local-input/arm", "/api/v1/local-input/disarm"],
+        )
 
     def test_environment_client_uses_exact_bounded_routes_and_payloads(self):
         snapshot_item = {
@@ -1160,6 +1290,52 @@ class LocalConsoleContractTests(unittest.TestCase):
         self.assertEqual(console.client.calls, ["disarm"])
         self.assertEqual(offered[0][0], "source_action")
         self.assertEqual(offered[0][1][1], "environment")
+
+    def test_arm_action_prefers_explicit_control_mode_and_status_generation(self):
+        class ImmediateThread:
+            def __init__(self, *, target, **_kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        class Client:
+            def __init__(self):
+                self.calls = []
+
+            def arm(self, *args):
+                self.calls.append(args)
+                return "armed"
+
+            def disarm(self):
+                return "disarmed"
+
+        console = MODULE.NoobLocalConsole.__new__(MODULE.NoobLocalConsole)
+        console.action_inflight = False
+        console.closing = False
+        console.video_modes = (
+            MODULE.VideoMode(
+                "720p60-control",
+                "Control Mode",
+                1280,
+                720,
+                60,
+                "MJPG",
+                1_843_200,
+                True,
+                True,
+            ),
+        )
+        console.current_state = mock.Mock(video_generation=12)
+        console.client = Client()
+        console.action_gate = MODULE.ActionGate()
+        console._set_buttons = lambda: None
+        offered = []
+        console._offer = offered.append
+        with mock.patch.object(MODULE.threading, "Thread", ImmediateThread):
+            console._action("arm")
+        self.assertEqual(console.client.calls, [("720p60-control", 12)])
+        self.assertEqual(offered, [("action", "armed")])
 
     def test_partial_arm_success_is_reconciled_with_disarm(self):
         class PartialArmClient(MODULE.GatewayClient):

@@ -2,7 +2,11 @@ import { app, BrowserWindow, ipcMain, Menu, protocol } from "electron";
 import type { IpcMainInvokeEvent } from "electron";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { GatewayInputCommand, PublicGatewayError } from "../shared/gateway-contract.js";
+import type {
+  GatewayClaimOptions,
+  GatewayInputCommand,
+  PublicGatewayError,
+} from "../shared/gateway-contract.js";
 import { readBearerFromStdin } from "./bootstrap-auth.js";
 import { DeviceManager, type DeviceConnection } from "./device-manager.js";
 import { GatewayClient, GatewayClientError } from "./gateway-client.js";
@@ -250,9 +254,31 @@ function registerIpc(): void {
     },
   );
 
-  trustedHandle("noob:claim", async () => {
+  trustedHandle("noob:claim", async (_event, rawOptions: unknown) => {
+    let options: GatewayClaimOptions | undefined;
+    if (rawOptions !== undefined) {
+      if (
+        typeof rawOptions !== "object" ||
+        rawOptions === null ||
+        Array.isArray(rawOptions) ||
+        Object.keys(rawOptions).sort().join(",") !== "controlModeId,expectedVideoGeneration"
+      ) {
+        publicFailure(new GatewayClientError("invalid_control_mode_request"));
+      }
+      const candidate = rawOptions as Record<string, unknown>;
+      if (
+        typeof candidate.controlModeId !== "string" ||
+        typeof candidate.expectedVideoGeneration !== "number"
+      ) {
+        publicFailure(new GatewayClientError("invalid_control_mode_request"));
+      }
+      options = {
+        controlModeId: candidate.controlModeId,
+        expectedVideoGeneration: candidate.expectedVideoGeneration,
+      };
+    }
     try {
-      return await gateway.claim();
+      return await gateway.claim(options);
     } catch (error) {
       publicFailure(error);
     }
@@ -262,7 +288,8 @@ function registerIpc(): void {
     try {
       return await gateway.renew();
     } catch (error) {
-      gateway.clearLease();
+      // Preserve the scoped lease across an ambiguous transport result so the
+      // renderer can still perform one exact, non-preemptive release attempt.
       publicFailure(error);
     }
   });
@@ -271,7 +298,8 @@ function registerIpc(): void {
     try {
       return await gateway.release();
     } catch (error) {
-      gateway.clearLease();
+      // GatewayClient clears only after an authoritative released response.
+      // Clearing here would turn the renderer's exact retry into lease_required.
       publicFailure(error);
     }
   });
@@ -292,7 +320,8 @@ function registerIpc(): void {
     try {
       return await gateway.releaseAll();
     } catch (error) {
-      gateway.clearLease();
+      // Keep any scoped lease available while the renderer marks release as
+      // pending; a timeout does not prove that another owner may be disturbed.
       publicFailure(error);
     }
   });

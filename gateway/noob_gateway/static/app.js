@@ -39,8 +39,162 @@
     return Math.max(250, Math.floor(ttl / 2));
   }
 
+  function framePollDelay(controlActive, activeDelayMs = 18, idleDelayMs = 200) {
+    return controlActive ? activeDelayMs : idleDelayMs;
+  }
+
+  function controlClaimBodyFromCatalog(catalog) {
+    if (!catalog || catalog.ok !== true || !Array.isArray(catalog.modes)
+        || !Number.isInteger(catalog.generation)
+        || catalog.generation < 0 || catalog.generation > 2147483647) {
+      throw new Error("Capture modes unavailable");
+    }
+    const candidates = catalog.modes.filter((mode) => (
+      mode && mode.validated === true && mode.control_mode === true
+      && typeof mode.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(mode.id)
+    ));
+    if (candidates.length > 1) throw new Error("Control Mode is ambiguous");
+    if (candidates.length === 0) return {};
+    return {
+      control_mode_id: candidates[0].id,
+      expected_video_generation: catalog.generation,
+    };
+  }
+
+  function controlClaimConfirmed(requestBody, response) {
+    if (!Object.prototype.hasOwnProperty.call(requestBody, "control_mode_id")) return true;
+    return Boolean(
+      response && response.control_mode && response.control_mode.active === true
+      && response.video
+      && response.video.active_mode_id === requestBody.control_mode_id
+    );
+  }
+
+  function prepareTrustedControlGesture(screenElement, captureControl) {
+    // Keep this synchronous: pointer lock is accepted only while the browser
+    // is still handling the operator's trusted click.
+    captureControl.checked = true;
+    try {
+      const lockRequest = screenElement.requestPointerLock();
+      if (lockRequest && typeof lockRequest.catch === "function") {
+        lockRequest.catch(() => {});
+      }
+    } catch (_) { /* keyboard control and click-to-lock fallback remain */ }
+  }
+
+  function boundedHeaderInteger(headers, name) {
+    if (!headers || typeof headers.get !== "function") return {present: false, value: null};
+    const raw = headers.get(name);
+    if (raw === null || raw === undefined) return {present: false, value: null};
+    if (!/^(0|[1-9][0-9]{0,15})$/.test(raw)) return {present: true, value: null};
+    const value = Number(raw);
+    return Number.isSafeInteger(value)
+      ? {present: true, value}
+      : {present: true, value: null};
+  }
+
+  function createLatestFramePoller({
+    fetchFrame,
+    readFrame,
+    publishFrame,
+    isControlActive,
+    onError = () => {},
+    schedule = (callback, delay) => setTimeout(callback, delay),
+    cancel = (timer) => clearTimeout(timer),
+    activeDelayMs = 18,
+    idleDelayMs = 200,
+  }) {
+    let running = false;
+    let timer = 0;
+    let lifecycle = 0;
+    let lastSequence = null;
+    let lastGeneration = null;
+
+    function nextDelay() {
+      let active = false;
+      try { active = Boolean(isControlActive()); } catch (_) { /* idle is safest */ }
+      return framePollDelay(active, activeDelayMs, idleDelayMs);
+    }
+
+    function scheduleNext(run) {
+      if (!running || run !== lifecycle) return;
+      timer = schedule(() => tick(run), nextDelay());
+    }
+
+    async function tick(run) {
+      timer = 0;
+      if (!running || run !== lifecycle) return;
+      try {
+        const response = await fetchFrame();
+        if (!running || run !== lifecycle) return;
+        if (!response || response.ok !== true) throw new Error("Frame unavailable");
+
+        const sequence = boundedHeaderInteger(response.headers, "X-NOOB-Frame-Sequence");
+        const generation = boundedHeaderInteger(response.headers, "X-NOOB-Video-Generation");
+        if ((sequence.present && sequence.value === null)
+            || (generation.present && generation.value === null)) return;
+        if (generation.value !== null && generation.value !== lastGeneration) {
+          lastGeneration = generation.value;
+          lastSequence = null;
+        }
+        if (sequence.value !== null && lastSequence !== null && sequence.value === lastSequence) {
+          return;
+        }
+        // Frame requests are strictly sequential, so a lower sequence cannot
+        // be a late response from this poller. Treat it as a new gateway
+        // process epoch even when an older gateway omits a changed generation.
+        if (sequence.value !== null && lastSequence !== null && sequence.value < lastSequence) {
+          lastSequence = null;
+        }
+
+        const frame = await readFrame(response);
+        if (!running || run !== lifecycle) return;
+        if (sequence.value !== null) lastSequence = sequence.value;
+        publishFrame(frame);
+      } catch (error) {
+        // A transport break may indicate a gateway restart, where sequence
+        // counters begin a new epoch.  Preserve strict ordering within every
+        // uninterrupted epoch, then recover on the first fresh response.
+        lastSequence = null;
+        lastGeneration = null;
+        try { onError(error); } catch (_) { /* status polling owns diagnostics */ }
+      } finally {
+        scheduleNext(run);
+      }
+    }
+
+    function start() {
+      if (running) return;
+      running = true;
+      lifecycle += 1;
+      lastSequence = null;
+      lastGeneration = null;
+      const run = lifecycle;
+      timer = schedule(() => tick(run), 0);
+    }
+
+    function stop() {
+      if (!running && !timer) return;
+      running = false;
+      lifecycle += 1;
+      if (timer) cancel(timer);
+      timer = 0;
+    }
+
+    return Object.freeze({start, stop, running: () => running});
+  }
+
   if (typeof document === "undefined" && typeof module !== "undefined" && module.exports) {
-    module.exports = {createSerializedInputQueue, leaseRenewInterval};
+    module.exports = {
+      boundedHeaderInteger,
+      controlClaimBodyFromCatalog,
+      controlClaimConfirmed,
+      createLatestFramePoller,
+      createSerializedInputQueue,
+      framePollDelay,
+      leaseRenewInterval,
+      prepareTrustedControlGesture,
+    };
     return;
   }
 
@@ -59,7 +213,6 @@
   let lease = "";
   let frameUrl = "";
   let renewTimer = 0;
-  let frameTimer = 0;
   let statusTimer = 0;
   let mouseX = 0;
   let mouseY = 0;
@@ -154,15 +307,28 @@
     token = tokenInput.value.trim();
     if (!token) return;
     try {
-      const data = await post("/api/v1/control/claim");
+      const modeResponse = await fetch("/api/v1/video/modes", {
+        headers: {Authorization: `Bearer ${token}`},
+        cache: "no-store",
+      });
+      if (!modeResponse.ok) throw new Error("Capture modes unavailable");
+      const claimBody = controlClaimBodyFromCatalog(await modeResponse.json());
+      const data = await post("/api/v1/control/claim", claimBody);
       lease = data.lease;
+      if (!controlClaimConfirmed(claimBody, data)) {
+        await failClosed("Control Mode was not confirmed");
+        return;
+      }
       tokenInput.value = "";
       setConnected(true);
+      captureToggle.checked = true;
+      if (data.video) statusView.textContent = JSON.stringify(data, null, 2);
       clearInterval(renewTimer);
       renewTimer = setInterval(() => { void renewLease(); }, leaseRenewInterval(data.ttl_ms));
       startPolling();
     } catch (error) {
-      setConnected(false, error.message);
+      if (lease) await failClosed(error.message || "Control claim failed");
+      else stopControl(error.message);
     }
   }
 
@@ -181,17 +347,20 @@
     await failClosed("Input released");
   }
 
-  async function pollFrame() {
-    if (!token) return;
-    try {
-      const response = await fetch("/api/v1/frame.jpg", {headers: {Authorization: `Bearer ${token}`}, cache: "no-store"});
-      if (!response.ok) return;
-      const next = URL.createObjectURL(await response.blob());
+  const framePoller = createLatestFramePoller({
+    fetchFrame: () => fetch("/api/v1/frame.jpg", {
+      headers: {Authorization: `Bearer ${token}`},
+      cache: "no-store",
+    }),
+    readFrame: (response) => response.blob(),
+    publishFrame: (blob) => {
+      const next = URL.createObjectURL(blob);
       screen.src = next;
       if (frameUrl) URL.revokeObjectURL(frameUrl);
       frameUrl = next;
-    } catch (_) { /* status polling reports availability */ }
-  }
+    },
+    isControlActive: () => Boolean(lease) && !failClosedPromise,
+  });
 
   async function pollStatus() {
     if (!token) return;
@@ -202,14 +371,29 @@
   }
 
   function startPolling() {
-    clearInterval(frameTimer);
     clearInterval(statusTimer);
-    pollFrame(); pollStatus();
-    frameTimer = setInterval(pollFrame, 200);
+    framePoller.start();
+    pollStatus();
     statusTimer = setInterval(pollStatus, 1000);
   }
 
-  connectButton.addEventListener("click", connect);
+  function stopPolling() {
+    framePoller.stop();
+    clearInterval(statusTimer);
+    statusTimer = 0;
+    if (frameUrl) URL.revokeObjectURL(frameUrl);
+    frameUrl = "";
+  }
+
+  connectButton.addEventListener("click", () => {
+    token = tokenInput.value.trim();
+    if (!token || lease || failClosedPromise) return;
+    // Pointer lock must originate in this trusted click. The authenticated
+    // mode lookup and atomic claim can then complete asynchronously without a
+    // second gesture. Unsupported browsers retain the later video-click path.
+    prepareTrustedControlGesture(screen, captureToggle);
+    void connect();
+  });
   releaseButton.addEventListener("click", releaseAll);
   typeButton.addEventListener("click", () => {
     const text = typeText.value;
@@ -260,6 +444,14 @@
   });
   screen.addEventListener("contextmenu", (event) => event.preventDefault());
   window.addEventListener("blur", () => { if (lease) releaseAll(); });
-  document.addEventListener("visibilitychange", () => { if (document.hidden && lease) releaseAll(); });
-  window.addEventListener("pagehide", () => { if (lease) void releaseAll(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && lease) void releaseAll();
+  });
+  window.addEventListener("pagehide", () => {
+    stopPolling();
+    if (lease) void releaseAll();
+  });
+  window.addEventListener("pageshow", () => {
+    if (token) startPolling();
+  });
 })();

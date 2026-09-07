@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  GatewayClaimOptions,
   GatewayConfigView,
   GatewayInputCommand,
+  GatewayOperationResult,
   GatewayStatus,
   VideoMode,
 } from "../../shared/gateway-contract";
@@ -12,6 +14,11 @@ import {
   mapKeyboardEvent,
   mergeGatewayMouseMoves,
 } from "../input/input-mapping";
+import {
+  readControlModePreference,
+  selectLowLatencyVideoMode,
+  writeControlModePreference,
+} from "../video/control-mode";
 
 export type OperatorMode = "human" | "agent";
 export type ConnectionState = "connecting" | "live" | "degraded" | "unauthenticated";
@@ -36,6 +43,10 @@ function isAuthenticationFailure(error: unknown): boolean {
     (error.status === 401 || error.code === "token_required" || error.code === "invalid_token");
 }
 
+function isConfirmedRelease(result: GatewayOperationResult): boolean {
+  return result.released === true && result.controlMode?.active !== true;
+}
+
 export interface OperatorController {
   config: GatewayConfigView;
   status: GatewayStatus | null;
@@ -55,19 +66,22 @@ export interface OperatorController {
   videoModes: VideoMode[];
   videoModeBusy: boolean;
   videoModeError: string | null;
+  controlModeEnabled: boolean;
+  controlModeActive: boolean;
+  controlModeProfile: VideoMode | null;
   lastAction: string;
   streamGeneration: number;
   setAuthDialogOpen(open: boolean): void;
   adoptConnection(config: GatewayConfigView): Promise<void>;
   bootstrapToken(token: string): Promise<boolean>;
   clearToken(): Promise<void>;
-  claimControl(): Promise<void>;
   takeDirectControl(element: HTMLElement): Promise<void>;
   releaseControl(): Promise<boolean>;
   emergencyRelease(): Promise<void>;
   armLocalInput(): Promise<void>;
   disarmLocalInput(): Promise<boolean>;
   switchVideoMode(modeId: string): Promise<void>;
+  setControlModeEnabled(enabled: boolean): void;
   setMode(mode: OperatorMode): void;
   toggleKeyboardCapture(): void;
   togglePointerCapture(): void;
@@ -95,6 +109,14 @@ export function useOperatorController(): OperatorController {
   const [videoModes, setVideoModes] = useState<VideoMode[]>([]);
   const [videoModeBusy, setVideoModeBusy] = useState(false);
   const [videoModeError, setVideoModeError] = useState<string | null>(null);
+  const [controlModeEnabled, setControlModeEnabledState] = useState(() => {
+    try {
+      return readControlModePreference(window.localStorage);
+    } catch {
+      return true;
+    }
+  });
+  const [controlModeClaimActive, setControlModeClaimActive] = useState(false);
   const [lastAction, setLastAction] = useState("—");
   const [streamGeneration, setStreamGeneration] = useState(0);
 
@@ -107,11 +129,18 @@ export function useOperatorController(): OperatorController {
   const modeRef = useRef<OperatorMode>("human");
   const emergencyInFlightRef = useRef<Promise<void> | null>(null);
   const videoModeInFlightRef = useRef(false);
+  const controlModeEnabledRef = useRef(controlModeEnabled);
   const ownershipTransitionRef = useRef<"claim" | "release" | "arm" | "disarm" | null>(null);
   const statusMutationGenerationRef = useRef(0);
   const pressedKeysRef = useRef(new Set<string>());
   const inputFifoRef = useRef<BoundedInputFifo | null>(null);
   if (inputFifoRef.current === null) inputFifoRef.current = new BoundedInputFifo(128);
+
+  const controlModeProfile = useMemo(
+    () => selectLowLatencyVideoMode(videoModes),
+    [videoModes],
+  );
+  const controlModeActive = claimed && controlModeClaimActive;
 
   const applyLocalRelease = useCallback((action = "Input state released") => {
     inputFifoRef.current?.invalidate();
@@ -123,6 +152,7 @@ export function useOperatorController(): OperatorController {
     setKeyboardCapture(false);
     setPointerCapture(false);
     setPointerLocked(false);
+    setControlModeClaimActive(false);
     setLeaseExpiresAt(null);
     setLeaseRemainingMs(null);
     setLastAction(action);
@@ -146,6 +176,11 @@ export function useOperatorController(): OperatorController {
     setConnection("live");
     setSessionStartedAt((current) => current ?? new Date());
     setStreamGeneration(nextStatus.video.generation);
+  }, []);
+
+  const installVideoStatus = useCallback((video: GatewayStatus["video"]) => {
+    setStreamGeneration(video.generation);
+    setStatus((current) => current === null ? current : { ...current, video });
   }, []);
 
   useEffect(() => {
@@ -259,6 +294,19 @@ export function useOperatorController(): OperatorController {
     }
   }, [applyLocalRelease]);
 
+  const setControlModeEnabled = useCallback((enabled: boolean) => {
+    if (claimedRef.current || ownershipTransitionRef.current !== null || videoModeInFlightRef.current) {
+      return;
+    }
+    controlModeEnabledRef.current = enabled;
+    setControlModeEnabledState(enabled);
+    try {
+      writeControlModePreference(window.localStorage, enabled);
+    } catch {
+      // Preference persistence is optional; control safety is not.
+    }
+  }, []);
+
   useEffect(() => {
     if (!authenticated) return undefined;
     let cancelled = false;
@@ -364,73 +412,140 @@ export function useOperatorController(): OperatorController {
     [loseControl],
   );
 
-  const claimControl = useCallback(async () => {
-    if (
-      !authenticatedRef.current ||
-      claimedRef.current ||
-      ownershipTransitionRef.current !== null ||
-      status?.local_input.armed === true ||
-      status?.local_input.exclusive_grab === true
-    ) return;
-    ownershipTransitionRef.current = "claim";
-    const generation = ++statusMutationGenerationRef.current;
-    try {
-      await inputFifoRef.current?.whenIdle();
-      if (!authenticatedRef.current || claimedRef.current) return;
-      const result = await noobApi.claim();
-      if (!authenticatedRef.current || generation !== statusMutationGenerationRef.current) {
-        await noobApi.release().catch(() => undefined);
-        return;
+  const finalizeUnpublishedLease = useCallback(async (): Promise<{
+    confirmed: boolean;
+    restoreFailed: boolean;
+  }> => {
+    let confirmed = false;
+    let leaseInvalid = false;
+    let completed: GatewayOperationResult | null = null;
+    for (let attempt = 0; attempt < 2 && !confirmed; attempt += 1) {
+      try {
+        const result = await noobApi.release();
+        confirmed = isConfirmedRelease(result);
+        if (confirmed) completed = result;
+      } catch (error) {
+        leaseInvalid = error instanceof OperatorApiError && error.code === "lease_invalid";
+        if (leaseInvalid) break;
       }
-      inputFifoRef.current?.invalidate();
-      claimedRef.current = true;
-      claimStartedAtRef.current = Date.now();
-      leaseTtlRef.current = result.ttlMs;
-      setClaimed(true);
-      setLeaseExpiresAt(Date.now() + result.ttlMs);
-      setLeaseRemainingMs(result.ttlMs);
-      statusMutationGenerationRef.current += 1;
+    }
+    if (leaseInvalid) {
+      try {
+        const authoritative = await noobApi.status();
+        confirmed =
+          authoritative.control.active !== true &&
+          authoritative.control.release_required !== true;
+        if (confirmed) {
+          setStatus(authoritative);
+          installVideoStatus(authoritative.video);
+        }
+      } catch {
+        confirmed = false;
+      }
+    } else if (!confirmed && authenticatedRef.current) {
+      try {
+        const result = await noobApi.releaseAll();
+        confirmed = isConfirmedRelease(result);
+        if (confirmed) completed = result;
+      } catch {
+        confirmed = false;
+      }
+    }
+
+    if (completed?.video !== undefined) installVideoStatus(completed.video);
+    const restoreFailed = completed?.controlMode?.restoreState === "failed";
+    if (restoreFailed) {
+      setVideoModeError(completed?.controlMode?.error ?? "control_mode_restore_failed");
+    }
+    if (!confirmed) {
       setStatus((current) => current === null
         ? current
         : {
             ...current,
-            control: {
-              ...current.control,
-              active: true,
-              expires_in_ms: result.ttlMs,
-            },
+            control: { ...current.control, active: true, release_required: true },
           });
-      setLastAction("Control claimed");
-    } catch {
-      setLastAction("Control unavailable");
-    } finally {
-      ownershipTransitionRef.current = null;
     }
-  }, [status?.local_input.armed, status?.local_input.exclusive_grab]);
+    return { confirmed, restoreFailed };
+  }, [installVideoStatus]);
 
   const releaseControl = useCallback(async (): Promise<boolean> => {
     if (!claimedRef.current) return true;
     if (ownershipTransitionRef.current !== null) return false;
     ownershipTransitionRef.current = "release";
+    const restoringControlMode = controlModeActive;
+    if (restoringControlMode) setVideoModeBusy(true);
     statusMutationGenerationRef.current += 1;
     let confirmed = false;
-    try {
-      await sendInput({ op: "release_all" }, false);
-      await noobApi.release();
+    let restoredVideo: GatewayStatus["video"] | undefined;
+    let restoredControlMode: Awaited<ReturnType<typeof noobApi.release>>["controlMode"];
+    let lastScopedError: unknown;
+    const recordConfirmedRelease = (result: GatewayOperationResult) => {
+      if (!isConfirmedRelease(result)) throw new Error("control_release_unconfirmed");
+      restoredVideo = result.video;
+      restoredControlMode = result.controlMode;
       confirmed = true;
+    };
+    try {
+      for (let attempt = 0; attempt < 2 && !confirmed; attempt += 1) {
+        try {
+          recordConfirmedRelease(await noobApi.release());
+        } catch (error) {
+          lastScopedError = error;
+          if (error instanceof OperatorApiError && error.code === "lease_invalid") break;
+        }
+      }
+      if (
+        !confirmed &&
+        lastScopedError instanceof OperatorApiError &&
+        lastScopedError.code === "lease_invalid"
+      ) {
+        // A lost first response can make the exact retry observe an already
+        // released lease. Reconcile read-only so a newer owner is never
+        // disturbed by a global release.
+        const authoritative = await noobApi.status();
+        if (
+          authoritative.control.active !== true &&
+          authoritative.control.release_required !== true
+        ) {
+          restoredVideo = authoritative.video;
+          confirmed = true;
+          setStatus(authoritative);
+        }
+      } else if (!confirmed) {
+        recordConfirmedRelease(await noobApi.releaseAll());
+      }
     } catch {
-      try {
-        await noobApi.release();
-        confirmed = true;
-      } catch {
-        confirmed = false;
+      if (!confirmed && !(lastScopedError instanceof OperatorApiError && lastScopedError.code === "lease_invalid")) {
+        try {
+          recordConfirmedRelease(await noobApi.releaseAll());
+        } catch {
+          confirmed = false;
+        }
       }
     } finally {
-      applyLocalRelease(confirmed ? "Control released" : "Control release unconfirmed");
+      applyLocalRelease(confirmed ? "Control released" : "Release pending");
+      if (restoredVideo !== undefined) installVideoStatus(restoredVideo);
+      if (!confirmed) {
+        setStatus((current) => current === null
+          ? current
+          : {
+              ...current,
+              control: {
+                ...current.control,
+                active: true,
+                release_required: true,
+              },
+            });
+      }
+      if (restoredControlMode?.restoreState === "failed") {
+        setVideoModeError(restoredControlMode.error ?? "control_mode_restore_failed");
+        setLastAction("Control released · capture restore failed");
+      }
       ownershipTransitionRef.current = null;
+      if (restoringControlMode) setVideoModeBusy(false);
     }
     return confirmed;
-  }, [applyLocalRelease, sendInput]);
+  }, [applyLocalRelease, controlModeActive, installVideoStatus]);
 
   const emergencyRelease = useCallback(async () => {
     statusMutationGenerationRef.current += 1;
@@ -440,17 +555,37 @@ export function useOperatorController(): OperatorController {
       await emergencyInFlightRef.current;
       return;
     }
+    setLocalInputBusy(true);
     const operation = noobApi.releaseAll()
-      .then(() => undefined)
+      .then((result) => {
+        if (result.video !== undefined) installVideoStatus(result.video);
+        setStatus((current) => current === null
+          ? current
+          : {
+              ...current,
+              control: { ...current.control, active: false, release_required: false },
+            });
+        if (result.controlMode?.restoreState === "failed") {
+          setVideoModeError(result.controlMode.error ?? "control_mode_restore_failed");
+          setLastAction("Input released · capture restore failed");
+        }
+      })
       .catch(() => {
-        setLastAction("Release request failed");
+        setStatus((current) => current === null
+          ? current
+          : {
+              ...current,
+              control: { ...current.control, active: true, release_required: true },
+            });
+        setLastAction("Release pending");
       })
       .finally(() => {
         emergencyInFlightRef.current = null;
+        setLocalInputBusy(false);
       });
     emergencyInFlightRef.current = operation;
     await operation;
-  }, [applyLocalRelease]);
+  }, [applyLocalRelease, installVideoStatus]);
 
   const armLocalInput = useCallback(async () => {
     const localInput = status?.local_input;
@@ -459,7 +594,9 @@ export function useOperatorController(): OperatorController {
       connection !== "live" ||
       claimedRef.current ||
       ownershipTransitionRef.current !== null ||
-      status?.control.active === true ||
+      (status?.control.active === true &&
+        status?.local_input.armed !== true &&
+        status?.local_input.exclusive_grab !== true) ||
       localInput === undefined ||
       !localInput.enabled ||
       !localInput.ready ||
@@ -573,12 +710,22 @@ export function useOperatorController(): OperatorController {
     if (
       !authenticatedRef.current ||
       claimedRef.current ||
-      ownershipTransitionRef.current !== null
+      ownershipTransitionRef.current !== null ||
+      emergencyInFlightRef.current !== null ||
+      videoModeInFlightRef.current ||
+      (status?.control.active === true &&
+        status?.local_input.armed !== true &&
+        status?.local_input.exclusive_grab !== true) ||
+      status?.control.release_required === true ||
+      status?.video.state === "switching" ||
+      status?.video.state === "rolling_back"
     ) return;
 
     ownershipTransitionRef.current = "claim";
     let generation = ++statusMutationGenerationRef.current;
     let leaseAcquired = false;
+    let atomicClaimAttempted = false;
+    let atomicClaimUncertain = false;
     let failureAction = "Direct control unavailable";
     setLocalInputBusy(true);
     setLocalInputError(null);
@@ -618,6 +765,31 @@ export function useOperatorController(): OperatorController {
         return;
       }
 
+      let claimOptions: GatewayClaimOptions | undefined;
+      let selectedControlMode: VideoMode | null = null;
+      if (controlModeEnabledRef.current) {
+        setVideoModeBusy(true);
+        setVideoModeError(null);
+        const catalog = await noobApi.videoModes();
+        if (
+          !authenticatedRef.current ||
+          generation !== statusMutationGenerationRef.current ||
+          document.pointerLockElement !== element
+        ) return;
+        const validatedModes = catalog.modes.filter((mode) => mode.validated);
+        setVideoModes(validatedModes);
+        selectedControlMode = selectLowLatencyVideoMode(validatedModes);
+        if (selectedControlMode === null) {
+          setVideoModeError("control_mode_profile_unavailable");
+          failureAction = "Control Mode unavailable";
+          return;
+        }
+        claimOptions = {
+          controlModeId: selectedControlMode.id,
+          expectedVideoGeneration: catalog.generation,
+        };
+      }
+
       await inputFifoRef.current?.whenIdle();
       if (
         !authenticatedRef.current ||
@@ -625,8 +797,20 @@ export function useOperatorController(): OperatorController {
         document.pointerLockElement !== element
       ) return;
 
-      const result = await noobApi.claim();
+      const requestedControlModeId = claimOptions?.controlModeId ?? null;
+      const atomicControlModeClaim = requestedControlModeId !== null;
+      atomicClaimAttempted = atomicControlModeClaim;
+      const result = await noobApi.claim(claimOptions);
       leaseAcquired = true;
+      if (atomicControlModeClaim && (
+        result.controlMode?.active !== true ||
+        result.video?.ready !== true ||
+        result.video.active_mode_id !== requestedControlModeId
+      )) {
+        setVideoModeError("control_mode_claim_unconfirmed");
+        failureAction = "Control Mode unconfirmed";
+        return;
+      }
       if (
         !authenticatedRef.current ||
         generation !== statusMutationGenerationRef.current ||
@@ -637,6 +821,7 @@ export function useOperatorController(): OperatorController {
       claimedRef.current = true;
       claimStartedAtRef.current = Date.now();
       leaseTtlRef.current = result.ttlMs;
+      if (result.video !== undefined) installVideoStatus(result.video);
       modeRef.current = "human";
       keyboardCaptureRef.current = true;
       pointerCaptureRef.current = true;
@@ -647,6 +832,7 @@ export function useOperatorController(): OperatorController {
       setKeyboardCapture(true);
       setPointerCapture(true);
       setPointerLocked(true);
+      setControlModeClaimActive(result.controlMode?.active === true);
       statusMutationGenerationRef.current += 1;
       setStatus((current) => current === null
         ? current
@@ -658,13 +844,30 @@ export function useOperatorController(): OperatorController {
               expires_in_ms: result.ttlMs,
             },
           });
-      setLastAction("Direct control active");
+      setLastAction(
+        selectedControlMode === null
+          ? "Direct control active"
+          : `Control Mode active · ${selectedControlMode.label}`,
+      );
     } catch (error) {
       const code = error instanceof OperatorApiError ? error.code : "operator_request_failed";
+      atomicClaimUncertain = atomicClaimAttempted && (
+        code === "control_claim_unconfirmed" ||
+        code === "video_mode_unconfirmed" ||
+        code === "invalid_claim_response" ||
+        code === "invalid_control_mode_response" ||
+        code === "gateway_unreachable" ||
+        code === "operator_request_failed"
+      );
       failureAction = code === "release_unconfirmed"
         ? "uConsole disarm unconfirmed"
-        : "Control unavailable";
+        : controlModeEnabledRef.current
+          ? "Control Mode unavailable"
+          : "Control unavailable";
       if (code === "release_unconfirmed") setLocalInputError(code);
+      if (controlModeEnabledRef.current && !isAuthenticationFailure(error)) {
+        setVideoModeError(code);
+      }
       if (isAuthenticationFailure(error)) {
         authenticatedRef.current = false;
         setAuthenticated(false);
@@ -675,13 +878,48 @@ export function useOperatorController(): OperatorController {
       }
     } finally {
       if (!claimedRef.current) {
-        if (leaseAcquired) await noobApi.release().catch(() => undefined);
+        if (leaseAcquired) {
+          const cleanup = await finalizeUnpublishedLease();
+          if (!cleanup.confirmed) {
+            failureAction = "Release pending";
+          } else if (cleanup.restoreFailed) {
+            failureAction = "Input released · capture restore failed";
+          }
+        } else if (atomicClaimUncertain && authenticatedRef.current) {
+          let cleanupConfirmed = false;
+          try {
+            const cleanup = await noobApi.releaseAll();
+            cleanupConfirmed = isConfirmedRelease(cleanup);
+            if (cleanup.video !== undefined) installVideoStatus(cleanup.video);
+            if (cleanup.controlMode?.restoreState === "failed") {
+              setVideoModeError(cleanup.controlMode.error ?? "control_mode_restore_failed");
+              failureAction = "Input released · capture restore failed";
+            }
+          } catch {
+            cleanupConfirmed = false;
+          }
+          if (!cleanupConfirmed) {
+            failureAction = "Release pending";
+            setStatus((current) => current === null
+              ? current
+              : {
+                  ...current,
+                  control: { ...current.control, active: true, release_required: true },
+                });
+          }
+        }
         applyLocalRelease(failureAction);
       }
       ownershipTransitionRef.current = null;
       setLocalInputBusy(false);
+      setVideoModeBusy(false);
     }
-  }, [applyLocalRelease]);
+  }, [
+    applyLocalRelease,
+    finalizeUnpublishedLease,
+    installVideoStatus,
+    status,
+  ]);
 
   const switchVideoMode = useCallback(async (modeId: string) => {
     const video = status?.video;
@@ -925,19 +1163,22 @@ export function useOperatorController(): OperatorController {
       videoModes,
       videoModeBusy,
       videoModeError,
+      controlModeEnabled,
+      controlModeActive,
+      controlModeProfile,
       lastAction,
       streamGeneration,
       setAuthDialogOpen,
       adoptConnection,
       bootstrapToken,
       clearToken,
-      claimControl,
       takeDirectControl,
       releaseControl,
       emergencyRelease,
       armLocalInput,
       disarmLocalInput,
       switchVideoMode,
+      setControlModeEnabled,
       setMode,
       toggleKeyboardCapture,
       togglePointerCapture,
@@ -951,11 +1192,13 @@ export function useOperatorController(): OperatorController {
       armLocalInput,
       authenticated,
       bootstrapToken,
-      claimControl,
       claimed,
       clearToken,
       config,
       connection,
+      controlModeActive,
+      controlModeEnabled,
+      controlModeProfile,
       emergencyRelease,
       keyboardCapture,
       lastAction,
@@ -971,6 +1214,7 @@ export function useOperatorController(): OperatorController {
       releaseControl,
       disarmLocalInput,
       switchVideoMode,
+      setControlModeEnabled,
       requestPointerLock,
       sendInput,
       sessionStartedAt,

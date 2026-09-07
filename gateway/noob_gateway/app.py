@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import json
 import math
 from importlib import resources
+import secrets
 from typing import Any
 
 from aiohttp import web
@@ -52,6 +54,21 @@ from .video import (
 
 class StrictJSONError(ValueError):
     pass
+
+
+class ControlTransitionInvalidated(RuntimeError):
+    """Raised when a release boundary cancels an in-flight control claim."""
+
+    def __init__(self, *, rolled_back: bool) -> None:
+        super().__init__("control claim was invalidated")
+        self.rolled_back = rolled_back
+
+
+@dataclass(frozen=True, slots=True)
+class _ControlVideoRestore:
+    owner: str
+    owner_id: str | None
+    mode_id: str | None
 
 
 def _reject_constant(_value: str) -> None:
@@ -104,6 +121,25 @@ def _require_empty_object(obj: dict[str, Any]) -> None:
         raise web.HTTPBadRequest(
             text='{"ok":false,"error":"bad_field"}', content_type="application/json"
         )
+
+
+def _control_claim_request(obj: dict[str, Any]) -> tuple[str, int] | None:
+    """Accept the legacy empty body or one exact atomic Control Mode request."""
+
+    if not obj:
+        return None
+    if set(obj) != {"control_mode_id", "expected_video_generation"}:
+        raise web.HTTPBadRequest(
+            text='{"ok":false,"error":"bad_field"}',
+            content_type="application/json",
+        )
+    mode_id = obj["control_mode_id"]
+    if not isinstance(mode_id, str):
+        raise web.HTTPBadRequest(
+            text='{"ok":false,"error":"bad_field"}',
+            content_type="application/json",
+        )
+    return mode_id, _generation(obj["expected_video_generation"])
 
 
 def _video_mode_request(obj: dict[str, Any]) -> tuple[str, int]:
@@ -292,7 +328,13 @@ class GatewayRuntime:
         self._closing = asyncio.Event()
         self.control_gate = asyncio.Lock()
         self._local_lease_id: str | None = None
+        self._local_control_arm_id: str | None = None
+        self._local_control_restore_result: tuple[str, dict[str, Any]] | None = None
         self._video_switching = False
+        self._video_transition_epoch = 0
+        self._video_transition_token: int | None = None
+        self._video_transition_kind: str | None = None
+        self._control_video_restore: _ControlVideoRestore | None = None
         self.local_input = local_input or LocalInputManager(
             config.local_input,
             self.submit_local_input,
@@ -338,7 +380,366 @@ class GatewayRuntime:
             return True
         self._local_lease_id = None
         success, _result = await self.attempt_emergency_release()
+        if success:
+            record = self._control_video_restore
+            # A local input lease is intentionally short-lived and may expire
+            # between physical events while both evdev devices remain armed.
+            # That idle release clears target HID state, but it must not bounce
+            # the capture device out of Control Mode.  The prior view belongs
+            # to the longer-lived local arm boundary and is restored only once
+            # that boundary is actually disarmed.
+            if not (
+                record is not None
+                and record.owner == "local"
+                and self.local_input.armed
+            ):
+                restore = await self._restore_control_video_locked()
+                if record is not None and record.owner == "local":
+                    if restore is not None and record.owner_id is not None:
+                        self._local_control_restore_result = (
+                            record.owner_id,
+                            restore,
+                        )
+                    if self._local_control_arm_id == record.owner_id:
+                        self._local_control_arm_id = None
         return success
+
+    def _reserve_video_transition_locked(self, kind: str) -> int:
+        if self._video_switching:
+            raise VideoSwitchInProgress("video mode switch is in progress")
+        self._video_transition_epoch += 1
+        token = self._video_transition_epoch
+        self._video_switching = True
+        self._video_transition_token = token
+        self._video_transition_kind = kind
+        return token
+
+    def _invalidate_video_transition_locked(self) -> None:
+        """Cancel lease issuance without racing the V4L2 operation itself."""
+
+        self._video_transition_epoch += 1
+
+    def _finish_video_transition_locked(self, token: int) -> None:
+        if self._video_transition_token != token:
+            return
+        self._video_switching = False
+        self._video_transition_token = None
+        self._video_transition_kind = None
+
+    @staticmethod
+    async def _settle_operation(
+        operation: Any,
+    ) -> tuple[Any | None, BaseException | None, asyncio.CancelledError | None]:
+        """Let one hardware transition reach a terminal state after cancellation.
+
+        Cancelling the HTTP request must not cancel V4L2 halfway through and
+        strand the gateway's transition flag.  The caller still receives its
+        cancellation after the operation and compensating cleanup settle.
+        """
+
+        task = asyncio.create_task(operation)
+        cancelled: asyncio.CancelledError | None = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
+            except BaseException:
+                # The child operation has reached its terminal failure state.
+                # Collect it below so callers can compensate while still
+                # preserving any cancellation delivered to this task.
+                break
+        try:
+            return task.result(), None, cancelled
+        except BaseException as exc:
+            return None, exc, cancelled
+
+    async def _acquire_control_gate_completion_safe(
+        self,
+    ) -> asyncio.CancelledError | None:
+        """Acquire the control gate without abandoning cleanup when cancelled."""
+
+        cancelled: asyncio.CancelledError | None = None
+        while True:
+            try:
+                await self.control_gate.acquire()
+                return cancelled
+            except asyncio.CancelledError as exc:
+                if cancelled is None:
+                    cancelled = exc
+
+    @staticmethod
+    def _restore_error(exc: BaseException) -> str:
+        if isinstance(exc, VideoSwitchFailed):
+            return exc.code
+        if isinstance(exc, VideoModeInvalid):
+            return "video_mode_invalid"
+        if isinstance(exc, VideoModeStale):
+            return "video_mode_stale"
+        if isinstance(exc, VideoSwitchInProgress):
+            return "video_mode_switching"
+        if isinstance(exc, VideoUnavailable):
+            return "video_unavailable"
+        return "video_restore_failed"
+
+    async def _restore_control_video_locked(
+        self,
+        *,
+        expected_owner: str | None = None,
+        expected_owner_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Restore a lease-bound viewing profile after physical HID release.
+
+        Callers hold ``control_gate`` and have already received a confirmed
+        Pico release.  The transition reservation stays visible while the lock
+        is deliberately released around blocking V4L2 I/O.
+        """
+
+        record = self._control_video_restore
+        if record is None or (
+            expected_owner is not None and record.owner != expected_owner
+        ) or (
+            expected_owner_id is not None and record.owner_id != expected_owner_id
+        ):
+            return None
+        self._control_video_restore = None
+        if record.mode_id is None:
+            return {
+                "active": False,
+                "restore_mode_id": None,
+                "restore_state": "not_requested",
+            }
+
+        token = self._reserve_video_transition_locked("control_restore")
+        generation = self.video.generation
+        status: dict[str, Any] | None = None
+        failure: BaseException | None = None
+        self.control_gate.release()
+        status, failure, cancelled = await self._settle_operation(
+            self.video.select_mode(record.mode_id, generation)
+        )
+        gate_cancelled = await self._acquire_control_gate_completion_safe()
+        self._finish_video_transition_locked(token)
+        if failure is not None and record.owner == "recovery":
+            # A failed compensation is an unfinished ownership transaction,
+            # not merely an operator viewing-preference failure. Preserve it
+            # across release-all and request cancellation so a new owner must
+            # first retry the rollback under the same gate.
+            self._control_video_restore = record
+        if cancelled is not None or gate_cancelled is not None:
+            raise cancelled or gate_cancelled
+        if isinstance(failure, asyncio.CancelledError):
+            raise failure
+
+        result: dict[str, Any] = {
+            "active": False,
+            "restore_mode_id": record.mode_id,
+            "restore_state": "restored" if failure is None else "failed",
+        }
+        if failure is not None:
+            result["error"] = self._restore_error(failure)
+        if status is not None:
+            result["video"] = status
+        return result
+
+    async def _drain_stale_control_restore_locked(self) -> dict[str, Any] | None:
+        """Finish an ownerless restore obligation before a new owner starts."""
+
+        record = self._control_video_restore
+        if record is None:
+            if self._local_control_arm_id is not None and not self.local_input.armed:
+                self._local_control_arm_id = None
+            return None
+        if record.owner == "local" and self.local_input.armed:
+            raise LocalInputUnavailable("local input is armed")
+        result = await self._restore_control_video_locked(
+            expected_owner=record.owner,
+            expected_owner_id=record.owner_id,
+        )
+        if (
+            record.owner == "recovery"
+            and result is not None
+            and result.get("restore_state") == "failed"
+        ):
+            # Compensation failure is different from a post-release viewing
+            # preference failure: no subsequent owner may overwrite this
+            # unfinished transaction. Keep retrying it at control boundaries.
+            self._control_video_restore = record
+            raise VideoSwitchFailed(
+                str(result.get("error", "video_mode_rollback_failed")),
+                rolled_back=False,
+            )
+        if (
+            record.owner == "local"
+            and self._local_control_arm_id == record.owner_id
+        ):
+            self._local_control_arm_id = None
+        return result
+
+    async def _rollback_control_entry(
+        self,
+        token: int,
+        restore_mode_id: str | None,
+        prior_cancellation: asyncio.CancelledError | None = None,
+    ) -> tuple[bool, BaseException | None, asyncio.CancelledError | None]:
+        """Compensate a completed entry and always clear its reservation."""
+
+        rolled_back = restore_mode_id is None
+        failure: BaseException | None = None
+        cancelled = prior_cancellation
+        if restore_mode_id is not None:
+            _status, failure, operation_cancelled = await self._settle_operation(
+                self.video.select_mode(restore_mode_id, self.video.generation)
+            )
+            if cancelled is None:
+                cancelled = operation_cancelled
+            rolled_back = failure is None
+        gate_cancelled = await self._acquire_control_gate_completion_safe()
+        if failure is not None and restore_mode_id is not None:
+            self._control_video_restore = _ControlVideoRestore(
+                owner="recovery",
+                owner_id=None,
+                mode_id=restore_mode_id,
+            )
+        self._finish_video_transition_locked(token)
+        self.control_gate.release()
+        if cancelled is None:
+            cancelled = gate_cancelled
+        return rolled_back, failure, cancelled
+
+    async def claim_control_mode(
+        self, mode_id: str, expected_generation: int
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        """Switch the eyes, then issue exactly one lease if still authorized.
+
+        The reservation prevents any other controller or manual mode switch
+        from crossing the V4L2 transition.  Release-all and local disarm may
+        invalidate the epoch while the lock is released; an invalidated epoch
+        is rolled back and can never issue a lease.
+        """
+
+        async with self.control_gate:
+            if self._video_switching:
+                raise VideoSwitchInProgress("video mode switch is in progress")
+            if not await self.release_expired_input():
+                raise LeaseReleaseRequired("input release is still required")
+            local_status = self.local_input.status
+            if (
+                self.local_input.armed
+                or local_status.get("exclusive_grab") is True
+            ):
+                raise LocalInputUnavailable("local input is armed")
+            lease = await self.lease.snapshot()
+            if lease.active:
+                raise LeaseBusy("controller already active")
+            await self._drain_stale_control_restore_locked()
+            control_profile = next(
+                (
+                    profile
+                    for profile in self.video.mode_catalog().get("modes", [])
+                    if profile.get("id") == mode_id
+                    and profile.get("validated") is True
+                    and profile.get("control_mode") is True
+                ),
+                None,
+            )
+            if control_profile is None:
+                raise VideoModeInvalid("video mode is not an enabled control profile")
+            previous_mode_id = self.video.status.get("active_mode_id")
+            restore_mode_id = (
+                previous_mode_id if previous_mode_id != mode_id else None
+            )
+            token = self._reserve_video_transition_locked("control_enter")
+
+        video_status, switch_failure, cancelled = await self._settle_operation(
+            self.video.select_mode(mode_id, expected_generation)
+        )
+        if switch_failure is not None:
+            gate_cancelled = await self._acquire_control_gate_completion_safe()
+            if (
+                isinstance(switch_failure, VideoSwitchFailed)
+                and switch_failure.rolled_back is False
+                and restore_mode_id is not None
+            ):
+                self._control_video_restore = _ControlVideoRestore(
+                    owner="recovery",
+                    owner_id=None,
+                    mode_id=restore_mode_id,
+                )
+            self._finish_video_transition_locked(token)
+            self.control_gate.release()
+            if cancelled is not None or gate_cancelled is not None:
+                raise cancelled or gate_cancelled
+            raise switch_failure
+        if cancelled is not None:
+            rolled_back, _failure, cleanup_cancelled = (
+                await self._rollback_control_entry(
+                    token, restore_mode_id, cancelled
+                )
+            )
+            raise cleanup_cancelled or cancelled
+
+        gate_cancelled = await self._acquire_control_gate_completion_safe()
+        valid_epoch = bool(
+            self._video_transition_token == token
+            and self._video_transition_epoch == token
+        )
+        if gate_cancelled is not None or not valid_epoch:
+            self.control_gate.release()
+            rolled_back, _failure, cleanup_cancelled = (
+                await self._rollback_control_entry(
+                    token, restore_mode_id, gate_cancelled
+                )
+            )
+            if cleanup_cancelled is not None:
+                raise cleanup_cancelled
+            raise ControlTransitionInvalidated(rolled_back=rolled_back)
+
+        lease_id, claim_failure, claim_cancelled = await self._settle_operation(
+            self.lease.claim()
+        )
+        if claim_cancelled is not None and lease_id is not None:
+            # The lease was never disclosed and no input could have used it.
+            # Clear it under the ownership gate before rolling the eyes back.
+            _ignored, clear_failure, _clear_cancelled = await self._settle_operation(
+                self.lease.force_clear()
+            )
+            if claim_failure is None:
+                claim_failure = clear_failure
+        if claim_failure is None and claim_cancelled is None:
+            assert isinstance(lease_id, str)
+            self._control_video_restore = _ControlVideoRestore(
+                owner="remote",
+                owner_id=lease_id,
+                mode_id=restore_mode_id,
+            )
+            self._finish_video_transition_locked(token)
+            self.control_gate.release()
+            return (
+                lease_id,
+                video_status,
+                {
+                    "active": True,
+                    "restore_mode_id": restore_mode_id,
+                },
+            )
+
+        self.control_gate.release()
+        rolled_back, rollback_failure, cleanup_cancelled = (
+            await self._rollback_control_entry(
+                token, restore_mode_id, claim_cancelled
+            )
+        )
+        if cleanup_cancelled is not None:
+            raise cleanup_cancelled
+        if rollback_failure is not None and not rolled_back:
+            raise VideoSwitchFailed(
+                "video_mode_rollback_failed", rolled_back=False
+            )
+        if claim_failure is not None:
+            raise claim_failure
+        raise ControlTransitionInvalidated(rolled_back=rolled_back)
 
     async def attempt_emergency_release(self) -> tuple[bool, Any | None]:
         """Release HID state and preserve the obligation across every failure."""
@@ -357,6 +758,7 @@ class GatewayRuntime:
         """Disarm a lease after a command whose execution result is unknown."""
 
         async with self.control_gate:
+            self._invalidate_video_transition_locked()
             self._local_lease_id = None
             await self.lease.force_clear()
             await self.lease.mark_release_required()
@@ -409,17 +811,33 @@ class GatewayRuntime:
 
         async with self.control_gate:
             lease_id, self._local_lease_id = self._local_lease_id, None
-            if lease_id is None:
+            arm_id = self._local_control_arm_id
+            local_control_mode = bool(
+                self._control_video_restore is not None
+                and self._control_video_restore.owner == "local"
+                and self._control_video_restore.owner_id == arm_id
+            )
+            if lease_id is None and not local_control_mode:
                 return True
-            if not await self.release_expired_input():
-                return False
-            try:
-                await self.lease.release(lease_id)
-            except LeaseInvalid:
-                # Expiry may already have released this local session.  Never
-                # release a newer lease that could belong to another operator.
-                return True
+            if lease_id is not None:
+                if not await self.release_expired_input():
+                    return False
+                try:
+                    await self.lease.release(lease_id)
+                except LeaseInvalid:
+                    # Expiry may already have released this local session.
+                    # Never release a newer lease that could belong to another
+                    # operator; a bounded release-all below remains safe.
+                    pass
             success, _result = await self.attempt_emergency_release()
+            if success and not self.local_input.armed:
+                restore = await self._restore_control_video_locked(
+                    expected_owner="local", expected_owner_id=arm_id
+                )
+                if restore is not None and arm_id is not None:
+                    self._local_control_restore_result = (arm_id, restore)
+                if self._local_control_arm_id == arm_id:
+                    self._local_control_arm_id = None
             return success
 
     async def arm_local_input(self) -> None:
@@ -430,13 +848,241 @@ class GatewayRuntime:
                 raise VideoSwitchInProgress("video mode switch is in progress")
             if not await self.release_expired_input():
                 raise LocalInputUnavailable("serial release is pending")
+            if not self.local_input.enabled:
+                raise LocalInputDisabled("local input is disabled")
+            local_status = self.local_input.status
+            if self.local_input.armed:
+                if local_status.get("exclusive_grab") is True:
+                    # A duplicate walk-up arm is idempotent. In particular,
+                    # never wait on LocalInputManager's event lock while its
+                    # idle-release callback is waiting on this control gate.
+                    return
+                raise LocalInputUnavailable("local input arm state is inconsistent")
+            if local_status.get("exclusive_grab") is True:
+                raise LocalInputUnavailable("local input grab state is inconsistent")
             snapshot = await self.lease.snapshot()
             if snapshot.active and self._local_lease_id is None:
                 raise LeaseBusy("another controller owns the lease")
-            await self.local_input.arm()
+            await self._drain_stale_control_restore_locked()
+            token = self._reserve_video_transition_locked("local_arm")
 
-    async def disarm_local_input(self, *, reason: str = "operator") -> bool:
-        return await self.local_input.disarm(reason=reason)
+        _result, arm_failure, cancelled = await self._settle_operation(
+            self.local_input.arm()
+        )
+        gate_cancelled = await self._acquire_control_gate_completion_safe()
+        snapshot = await self.lease.snapshot()
+        local_status = self.local_input.status
+        valid_epoch = bool(
+            self._video_transition_token == token
+            and self._video_transition_epoch == token
+            and not snapshot.release_required
+            and not (snapshot.active and self._local_lease_id is None)
+            and self.local_input.armed
+            and local_status.get("exclusive_grab") is True
+        )
+        self._finish_video_transition_locked(token)
+        self.control_gate.release()
+
+        if arm_failure is not None:
+            if cancelled is not None or gate_cancelled is not None:
+                raise cancelled or gate_cancelled
+            raise arm_failure
+        if cancelled is not None or gate_cancelled is not None or not valid_epoch:
+            disarm_result, disarm_failure, disarm_cancelled = await self._settle_operation(
+                self.disarm_local_input(reason="arm_cancelled")
+            )
+            del disarm_result
+            if disarm_failure is not None and not isinstance(
+                disarm_failure, asyncio.CancelledError
+            ):
+                raise disarm_failure
+            if cancelled is not None or gate_cancelled is not None:
+                raise cancelled or gate_cancelled
+            if disarm_cancelled is not None:
+                raise disarm_cancelled
+            raise ControlTransitionInvalidated(rolled_back=True)
+
+    async def arm_local_control_mode(
+        self, mode_id: str, expected_generation: int
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Enter a validated low-latency view before arming local controls.
+
+        Local evdev ownership is issued only after the capture transition has
+        produced a fresh frame and the reservation epoch is still current.
+        Release-all or disarm can invalidate the epoch while V4L2 I/O is in
+        flight, in which case the request rolls back and can never arm late.
+        """
+
+        async with self.control_gate:
+            if self._video_switching:
+                raise VideoSwitchInProgress("video mode switch is in progress")
+            if not await self.release_expired_input():
+                raise LocalInputUnavailable("serial release is pending")
+            if not self.local_input.enabled:
+                raise LocalInputDisabled("local input is disabled")
+            snapshot = await self.lease.snapshot()
+            if snapshot.active and self._local_lease_id is None:
+                raise LeaseBusy("another controller owns the lease")
+            if self.local_input.armed:
+                raise LocalInputUnavailable("local input is already armed")
+            await self._drain_stale_control_restore_locked()
+            control_profile = next(
+                (
+                    profile
+                    for profile in self.video.mode_catalog().get("modes", [])
+                    if profile.get("id") == mode_id
+                    and profile.get("validated") is True
+                    and profile.get("control_mode") is True
+                ),
+                None,
+            )
+            if control_profile is None:
+                raise VideoModeInvalid("video mode is not an enabled control profile")
+            previous_mode_id = self.video.status.get("active_mode_id")
+            restore_mode_id = (
+                previous_mode_id if previous_mode_id != mode_id else None
+            )
+            arm_id = secrets.token_hex(16)
+            token = self._reserve_video_transition_locked("local_control_enter")
+
+        video_status, switch_failure, cancelled = await self._settle_operation(
+            self.video.select_mode(mode_id, expected_generation)
+        )
+        if switch_failure is not None:
+            gate_cancelled = await self._acquire_control_gate_completion_safe()
+            if (
+                isinstance(switch_failure, VideoSwitchFailed)
+                and switch_failure.rolled_back is False
+                and restore_mode_id is not None
+            ):
+                self._control_video_restore = _ControlVideoRestore(
+                    owner="recovery",
+                    owner_id=None,
+                    mode_id=restore_mode_id,
+                )
+            self._finish_video_transition_locked(token)
+            self.control_gate.release()
+            if cancelled is not None or gate_cancelled is not None:
+                raise cancelled or gate_cancelled
+            raise switch_failure
+        if cancelled is not None:
+            _rolled_back, _failure, cleanup_cancelled = (
+                await self._rollback_control_entry(
+                    token, restore_mode_id, cancelled
+                )
+            )
+            raise cleanup_cancelled or cancelled
+
+        gate_cancelled = await self._acquire_control_gate_completion_safe()
+        valid_epoch = bool(
+            self._video_transition_token == token
+            and self._video_transition_epoch == token
+        )
+        if gate_cancelled is not None or not valid_epoch:
+            self.control_gate.release()
+            rolled_back, _failure, cleanup_cancelled = (
+                await self._rollback_control_entry(
+                    token, restore_mode_id, gate_cancelled
+                )
+            )
+            if cleanup_cancelled is not None:
+                raise cleanup_cancelled
+            raise ControlTransitionInvalidated(rolled_back=rolled_back)
+
+        _result, arm_failure, arm_cancelled = await self._settle_operation(
+            self.local_input.arm()
+        )
+        if arm_failure is None:
+            # Bind restoration to the durable physical arm session, never to
+            # the 750 ms event lease which is expected to come and go.
+            self._control_video_restore = _ControlVideoRestore(
+                owner="local",
+                owner_id=arm_id,
+                mode_id=restore_mode_id,
+            )
+            self._local_control_arm_id = arm_id
+            self._local_control_restore_result = None
+            self._finish_video_transition_locked(token)
+            self.control_gate.release()
+            if arm_cancelled is not None:
+                await self.disarm_local_input(reason="arm_cancelled")
+                raise arm_cancelled
+            return (
+                video_status,
+                {
+                    "active": True,
+                    "owner": "local",
+                    "restore_mode_id": restore_mode_id,
+                },
+            )
+
+        self.control_gate.release()
+        rolled_back, rollback_failure, cleanup_cancelled = (
+            await self._rollback_control_entry(
+                token, restore_mode_id, arm_cancelled
+            )
+        )
+        if cleanup_cancelled is not None:
+            raise cleanup_cancelled
+        if rollback_failure is not None and not rolled_back:
+            raise VideoSwitchFailed(
+                "video_mode_rollback_failed", rolled_back=False
+            )
+        raise arm_failure
+
+    async def _complete_local_disarm(
+        self, reason: str, arm_id: str | None
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Finish physical disarm, HID release, and any arm-bound restore."""
+
+        released = await self.local_input.disarm(reason=reason)
+        if not released:
+            return False, None
+        # Real LocalInputManager disarm invokes release_local_input.  Keep the
+        # invariant here as well for a no-event arm, alternate adapters, and
+        # test doubles that do not use that callback: restoration can happen
+        # only after a fresh, acknowledged HID release.
+        async with self.control_gate:
+            record = self._control_video_restore
+            if (
+                record is not None
+                and record.owner == "local"
+                and record.owner_id == arm_id
+            ):
+                success, _result = await self.attempt_emergency_release()
+                if not success:
+                    return False, None
+                restore = await self._restore_control_video_locked(
+                    expected_owner="local", expected_owner_id=arm_id
+                )
+                if restore is not None and arm_id is not None:
+                    self._local_control_restore_result = (arm_id, restore)
+            if self._local_control_arm_id == arm_id:
+                self._local_control_arm_id = None
+            completed = self._local_control_restore_result
+            if completed is not None and completed[0] == arm_id:
+                restore = completed[1]
+                self._local_control_restore_result = None
+            else:
+                restore = None
+        return True, restore
+
+    async def disarm_local_input(
+        self, *, reason: str = "operator"
+    ) -> tuple[bool, dict[str, Any] | None]:
+        async with self.control_gate:
+            self._invalidate_video_transition_locked()
+            arm_id = self._local_control_arm_id
+
+        result, failure, cancelled = await self._settle_operation(
+            self._complete_local_disarm(reason, arm_id)
+        )
+        if cancelled is not None:
+            raise cancelled
+        if failure is not None:
+            raise failure
+        assert isinstance(result, tuple)
+        return result
 
     async def switch_video_mode(
         self, mode_id: str, expected_generation: int
@@ -456,14 +1102,15 @@ class GatewayRuntime:
                 or local_status.get("exclusive_grab") is True
             ):
                 raise LeaseBusy("control is active")
-            self._video_switching = True
+            await self._drain_stale_control_restore_locked()
+            token = self._reserve_video_transition_locked("manual")
         try:
             # Degraded video remains recoverable through this path; only API
             # liveness and absence of HID ownership are preconditions.
             return await self.video.select_mode(mode_id, expected_generation)
         finally:
             async with self.control_gate:
-                self._video_switching = False
+                self._finish_video_transition_locked(token)
 
 
 RUNTIME_KEY: web.AppKey[GatewayRuntime] = web.AppKey("noob_runtime", GatewayRuntime)
@@ -521,6 +1168,7 @@ async def _status(request: web.Request) -> web.Response:
                 "active": lease.active,
                 "expires_in_ms": lease.expires_in_ms,
                 "release_required": lease.release_required,
+                "video_transition": runtime._video_transition_kind,
             },
         }
     )
@@ -528,7 +1176,72 @@ async def _status(request: web.Request) -> web.Response:
 
 async def _claim(request: web.Request) -> web.Response:
     runtime = _runtime(request)
-    _require_empty_object(await _strict_json(request, runtime.config.limits.max_body_bytes))
+    control_request = _control_claim_request(
+        await _strict_json(request, runtime.config.limits.max_body_bytes)
+    )
+    if control_request is not None:
+        try:
+            lease_id, video_status, control_mode = await runtime.claim_control_mode(
+                *control_request
+            )
+        except VideoModeInvalid:
+            return web.json_response(
+                {"ok": False, "error": "video_mode_invalid"}, status=400
+            )
+        except VideoModeStale:
+            return web.json_response(
+                {"ok": False, "error": "video_mode_stale"}, status=409
+            )
+        except VideoSwitchInProgress:
+            return web.json_response(
+                {"ok": False, "error": "video_mode_switching"}, status=409
+            )
+        except VideoSwitchFailed as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": exc.code,
+                    "rolled_back": exc.rolled_back,
+                    "video": runtime.video.status,
+                },
+                status=503,
+            )
+        except VideoUnavailable:
+            return web.json_response(
+                {"ok": False, "error": "video_unavailable"}, status=503
+            )
+        except LeaseBusy:
+            return web.json_response(
+                {"ok": False, "error": "lease_busy"}, status=409
+            )
+        except LeaseReleaseRequired:
+            return web.json_response(
+                {"ok": False, "error": "release_unconfirmed"}, status=503
+            )
+        except LocalInputUnavailable:
+            return web.json_response(
+                {"ok": False, "error": "local_input_armed"}, status=409
+            )
+        except ControlTransitionInvalidated as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "control_claim_cancelled",
+                    "rolled_back": exc.rolled_back,
+                    "video": runtime.video.status,
+                },
+                status=409,
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "lease": lease_id,
+                "ttl_ms": int(runtime.lease.ttl_seconds * 1000),
+                "video": video_status,
+                "control_mode": control_mode,
+            }
+        )
+
     async with runtime.control_gate:
         if runtime._video_switching:
             return web.json_response(
@@ -541,9 +1254,24 @@ async def _claim(request: web.Request) -> web.Response:
         # the local lease: a raw HTTP client must not be able to claim control
         # during that interval.
         local_status = runtime.local_input.status
-        if runtime.local_input.armed or local_status.get("exclusive_grab") is True:
+        if (
+            runtime.local_input.armed
+            or local_status.get("exclusive_grab") is True
+        ):
             return web.json_response(
                 {"ok": False, "error": "local_input_armed"}, status=409
+            )
+        try:
+            await runtime._drain_stale_control_restore_locked()
+        except VideoSwitchFailed as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": exc.code,
+                    "rolled_back": exc.rolled_back,
+                    "video": runtime.video.status,
+                },
+                status=503,
             )
         try:
             lease_id = await runtime.lease.claim()
@@ -598,7 +1326,16 @@ async def _release(request: web.Request) -> web.Response:
         success, _result = await runtime.attempt_emergency_release()
         if not success:
             return web.json_response({"ok": False, "error": "serial_unavailable"}, status=503)
-    return web.json_response({"ok": True, "released": True})
+        restore = await runtime._restore_control_video_locked(
+            expected_owner="remote", expected_owner_id=lease_id
+        )
+    payload: dict[str, Any] = {"ok": True, "released": True}
+    if restore is not None:
+        payload["control_mode"] = {
+            key: value for key, value in restore.items() if key != "video"
+        }
+        payload["video"] = restore.get("video", runtime.video.status)
+    return web.json_response(payload)
 
 
 async def _input(request: web.Request) -> web.Response:
@@ -648,21 +1385,46 @@ async def _input(request: web.Request) -> web.Response:
 async def _emergency_release(request: web.Request) -> web.Response:
     runtime = _runtime(request)
     _require_empty_object(await _strict_json(request, runtime.config.limits.max_body_bytes))
-    await runtime.disarm_local_input(reason="emergency_api")
+    _local_released, local_restore = await runtime.disarm_local_input(
+        reason="emergency_api"
+    )
     async with runtime.control_gate:
+        runtime._invalidate_video_transition_locked()
         runtime._local_lease_id = None
         await runtime.lease.force_clear()
         success, result = await runtime.attempt_emergency_release()
         if not success:
             return web.json_response({"ok": False, "error": "serial_unavailable"}, status=503)
-    return web.json_response({"ok": True, "released": True, "pico": result})
+        pending_record = runtime._control_video_restore
+        restore = await runtime._restore_control_video_locked()
+        if pending_record is not None and pending_record.owner == "local":
+            if runtime._local_control_arm_id == pending_record.owner_id:
+                runtime._local_control_arm_id = None
+        if restore is None:
+            restore = local_restore
+    payload: dict[str, Any] = {"ok": True, "released": True, "pico": result}
+    if restore is not None:
+        payload["control_mode"] = {
+            key: value for key, value in restore.items() if key != "video"
+        }
+        payload["video"] = restore.get("video", runtime.video.status)
+    return web.json_response(payload)
 
 
 async def _local_input_arm(request: web.Request) -> web.Response:
     runtime = _runtime(request)
-    _require_empty_object(await _strict_json(request, runtime.config.limits.max_body_bytes))
+    control_request = _control_claim_request(
+        await _strict_json(request, runtime.config.limits.max_body_bytes)
+    )
     try:
-        await runtime.arm_local_input()
+        if control_request is None:
+            await runtime.arm_local_input()
+            video_status = None
+            control_mode = None
+        else:
+            video_status, control_mode = await runtime.arm_local_control_mode(
+                *control_request
+            )
     except LocalInputDisabled:
         return web.json_response({"ok": False, "error": "local_input_disabled"}, status=409)
     except LocalInputUnavailable:
@@ -675,13 +1437,53 @@ async def _local_input_arm(request: web.Request) -> web.Response:
         return web.json_response(
             {"ok": False, "error": "video_mode_switching"}, status=409
         )
-    return web.json_response({"ok": True, "local_input": runtime.local_input.status})
+    except VideoModeInvalid:
+        return web.json_response(
+            {"ok": False, "error": "video_mode_invalid"}, status=400
+        )
+    except VideoModeStale:
+        return web.json_response(
+            {"ok": False, "error": "video_mode_stale"}, status=409
+        )
+    except VideoSwitchFailed as exc:
+        return web.json_response(
+            {
+                "ok": False,
+                "error": exc.code,
+                "rolled_back": exc.rolled_back,
+                "video": runtime.video.status,
+            },
+            status=503,
+        )
+    except VideoUnavailable:
+        return web.json_response(
+            {"ok": False, "error": "video_unavailable"}, status=503
+        )
+    except ControlTransitionInvalidated as exc:
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "control_claim_cancelled",
+                "rolled_back": exc.rolled_back,
+                "video": runtime.video.status,
+            },
+            status=409,
+        )
+    payload: dict[str, Any] = {
+        "ok": True,
+        "local_input": runtime.local_input.status,
+    }
+    if video_status is not None and control_mode is not None:
+        payload["video"] = video_status
+        payload["control_mode"] = control_mode
+    return web.json_response(payload)
 
 
 async def _local_input_disarm(request: web.Request) -> web.Response:
     runtime = _runtime(request)
     _require_empty_object(await _strict_json(request, runtime.config.limits.max_body_bytes))
-    if not await runtime.disarm_local_input(reason="operator"):
+    released, restore = await runtime.disarm_local_input(reason="operator")
+    if not released:
         return web.json_response(
             {
                 "ok": False,
@@ -690,7 +1492,17 @@ async def _local_input_disarm(request: web.Request) -> web.Response:
             },
             status=503,
         )
-    return web.json_response({"ok": True, "local_input": runtime.local_input.status})
+    payload: dict[str, Any] = {
+        "ok": True,
+        "local_input": runtime.local_input.status,
+        "video": runtime.video.status,
+    }
+    if restore is not None:
+        payload["control_mode"] = {
+            key: value for key, value in restore.items() if key != "video"
+        }
+        payload["video"] = restore.get("video", runtime.video.status)
+    return web.json_response(payload)
 
 
 async def _video_modes(request: web.Request) -> web.Response:

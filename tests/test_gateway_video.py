@@ -44,6 +44,17 @@ def capture_config() -> VideoConfig:
                 "1080p30", "1080p30", 1920, 1080, 30, 4_147_200, True
             ),
             VideoProfile(
+                "720p60-control",
+                "control",
+                1280,
+                720,
+                60,
+                1_843_200,
+                True,
+                control_mode=True,
+                mmap_buffers=2,
+            ),
+            VideoProfile(
                 "1440p30", "1440p30", 2560, 1440, 30, 7_372_800, False
             ),
         ),
@@ -198,6 +209,12 @@ class VideoModeStateMachineTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(VideoModeInvalid):
             await self.capture.select_mode("1440p30", 1)
 
+    async def test_unvalidated_default_control_profile_is_not_advertised(self):
+        capture = V4L2Capture(VideoConfig())
+        self.assertNotIn(
+            "720p60-control", {profile["id"] for profile in capture.modes}
+        )
+
     async def test_stale_generation_and_overlapping_switch_are_rejected(self):
         with self.assertRaises(VideoModeStale):
             await self.capture.select_mode("1080p30", 0)
@@ -278,6 +295,30 @@ class VideoModeStateMachineTests(unittest.IsolatedAsyncioTestCase):
                 await probe
         self.assertTrue(process.killed)
         self.assertTrue(process.reaped)
+
+    async def test_capture_uses_profile_specific_mmap_buffer_count(self):
+        profile = next(
+            item
+            for item in self.capture.config.profiles
+            if item.mode_id == "720p60-control"
+        )
+        calls = []
+
+        async def fail_after_recording(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise RuntimeError("stop after argument capture")
+
+        with mock.patch(
+            "noob_gateway.video.asyncio.create_subprocess_exec",
+            side_effect=fail_after_recording,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "argument capture"):
+                await V4L2Capture._capture_once(
+                    self.capture,
+                    profile, success_state="ready", ready=None
+                )
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--stream-mmap=2", calls[0][0])
 
 
 if __name__ == "__main__":

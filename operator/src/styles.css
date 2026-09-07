@@ -1174,6 +1174,56 @@ select:disabled {
   text-transform: uppercase;
 }
 
+.control-mode-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 9px;
+  align-items: center;
+  margin: 0 0 11px;
+  padding: 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: #0a1317;
+  cursor: pointer;
+}
+
+.control-mode-option--active {
+  border-color: #28c7c7;
+  background: linear-gradient(105deg, rgb(40 199 199 / 13%), #0a1317 68%);
+}
+
+.control-mode-option input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: #28c7c7;
+}
+
+.control-mode-option__copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.control-mode-option__copy strong {
+  color: #e2e9eb;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.control-mode-option__copy small {
+  color: #718087;
+  font-size: 9px;
+  line-height: 1.35;
+}
+
+.control-mode-option__state {
+  color: var(--signal-bright);
+  font: 650 9px/1 SFMono-Regular, ui-monospace, monospace;
+  letter-spacing: 0.035em;
+  text-transform: uppercase;
+}
+
 .capture-output-panel select {
   display: block;
   width: 100%;

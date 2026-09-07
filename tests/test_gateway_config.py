@@ -39,6 +39,7 @@ class VideoProfileConfigTests(unittest.TestCase):
             {
                 "720p20",
                 "720p30",
+                "720p60-control",
                 "1080p30",
                 "1200p30",
                 "1440p30",
@@ -53,6 +54,7 @@ class VideoProfileConfigTests(unittest.TestCase):
             "config/noob.uconsole.toml": [
                 "720p20",
                 "720p30",
+                "720p60-control",
                 "1080p30",
                 "1440p30",
                 "1200p30",
@@ -74,6 +76,20 @@ class VideoProfileConfigTests(unittest.TestCase):
                         or "4k" in item.label.lower()
                         for item in video.profiles
                     )
+                )
+                control_profiles = [
+                    item for item in video.profiles if item.control_mode
+                ]
+                self.assertEqual(len(control_profiles), 1)
+                control = control_profiles[0]
+                self.assertEqual(control.mode_id, "720p60-control")
+                self.assertEqual(
+                    (control.width, control.height, control.fps),
+                    (1280, 720, 60),
+                )
+                self.assertEqual(control.mmap_buffers, 2)
+                self.assertEqual(
+                    control.validated, relative == "config/noob.uconsole.toml"
                 )
 
     def test_pre_profile_fixed_mode_config_is_preserved_exactly(self):
@@ -147,6 +163,71 @@ validated = {validated}
                     pixel_format="MJPG", frame_bytes=1843200, validated="false"
                 )
             )
+
+    def test_control_profile_and_mmap_buffer_fields_are_strict(self):
+        template = """
+[video]
+default_mode = "safe-mode"
+
+[[video.profiles]]
+mode_id = "safe-mode"
+label = "Safe mode"
+width = 1280
+height = 720
+fps = 20
+max_frame_bytes = 1843200
+validated = true
+control_mode = {control_mode}
+mmap_buffers = {mmap_buffers}
+{extra}
+"""
+        loaded = self._load(
+            template.format(
+                control_mode="true", mmap_buffers=2, extra=""
+            )
+        )
+        profile = loaded.video.default_profile
+        self.assertTrue(profile.control_mode)
+        self.assertEqual(profile.mmap_buffers, 2)
+
+        for control_mode in ("1", '"true"'):
+            with self.subTest(control_mode=control_mode):
+                with self.assertRaisesRegex(ConfigError, "must be a boolean"):
+                    self._load(
+                        template.format(
+                            control_mode=control_mode,
+                            mmap_buffers=2,
+                            extra="",
+                        )
+                    )
+        for mmap_buffers in (1, 9, "true"):
+            with self.subTest(mmap_buffers=mmap_buffers):
+                with self.assertRaises(ConfigError):
+                    self._load(
+                        template.format(
+                            control_mode="true",
+                            mmap_buffers=mmap_buffers,
+                            extra="",
+                        )
+                    )
+
+        duplicate = template.format(
+            control_mode="true",
+            mmap_buffers=2,
+            extra="""
+[[video.profiles]]
+mode_id = "second-mode"
+label = "Second mode"
+width = 1280
+height = 720
+fps = 30
+max_frame_bytes = 1843200
+validated = false
+control_mode = true
+""",
+        )
+        with self.assertRaisesRegex(ConfigError, "at most one control_mode"):
+            self._load(duplicate)
 
     def test_profile_ids_use_canonical_hyphen_only_64_character_grammar(self):
         prefix = "m" + "a" * 62 + "-"

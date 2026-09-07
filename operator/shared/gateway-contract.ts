@@ -75,6 +75,7 @@ export interface VideoMode {
   pixel_format: string;
   max_frame_bytes: number;
   validated: boolean;
+  control_mode?: boolean;
 }
 
 export interface GatewayVideoModesResult {
@@ -249,12 +250,28 @@ export interface GatewayDeviceConnectionResult {
 export interface GatewayClaimResult {
   ok: true;
   ttlMs: number;
+  video?: VideoStatus;
+  controlMode?: GatewayControlModeState;
+}
+
+export interface GatewayClaimOptions {
+  controlModeId: string;
+  expectedVideoGeneration: number;
+}
+
+export interface GatewayControlModeState {
+  active: boolean;
+  restoreModeId: string | null;
+  restoreState?: "not_requested" | "restored" | "failed";
+  error?: string;
 }
 
 export interface GatewayOperationResult {
   ok: true;
   released?: boolean;
   result?: unknown;
+  video?: VideoStatus;
+  controlMode?: GatewayControlModeState;
 }
 
 export interface EnvironmentCameraStateResult {
@@ -292,7 +309,8 @@ export interface GatewayLocalInputResult {
 export interface FrameResult {
   bytes: Uint8Array;
   contentType: "image/jpeg";
-  sequence: string | null;
+  sequence: number | null;
+  generation: number | null;
 }
 
 export interface NoobBridge {
@@ -309,7 +327,7 @@ export interface NoobBridge {
   getFrame(source?: "target" | "environment"): Promise<FrameResult>;
   getVideoModes(): Promise<GatewayVideoModesResult>;
   setVideoMode(modeId: string, expectedGeneration: number): Promise<GatewayVideoModeChangeResult>;
-  claimControl(): Promise<GatewayClaimResult>;
+  claimControl(options?: GatewayClaimOptions): Promise<GatewayClaimResult>;
   renewControl(): Promise<GatewayClaimResult>;
   releaseControl(): Promise<GatewayOperationResult>;
   sendInput(command: GatewayInputCommand): Promise<GatewayOperationResult>;

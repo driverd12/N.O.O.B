@@ -23,6 +23,7 @@ class PicoProtocolTests(unittest.TestCase):
         self.assertNotIn("receive_buffer.clear()", firmware)
         self.assertNotIn("del receive_buffer[:]", firmware)
         self.assertIn("receive_buffer = bytearray()", firmware)
+        self.assertIn('payload["fw"] = FIRMWARE_VERSION', firmware)
 
     def test_session(self):
         result = parse_command(encoded(op="session", watchdog_ms=2000))
@@ -51,6 +52,31 @@ class PicoProtocolTests(unittest.TestCase):
     def test_mouse_range(self):
         with self.assertRaisesRegex(ProtocolError, "bad_range"):
             parse_command(encoded(op="mouse_move", dx=128, dy=0, wheel=0))
+
+    def test_mouse_path_accepts_eight_signed_byte_samples(self):
+        samples = [[127, -127, 0] for _ in range(8)]
+        result = parse_command(encoded(op="mouse_path", samples=samples))
+        self.assertEqual(result["samples"], samples)
+
+    def test_mouse_path_rejects_more_than_eight_samples(self):
+        with self.assertRaisesRegex(ProtocolError, "bad_range"):
+            parse_command(encoded(op="mouse_path", samples=[[1, 0, 0]] * 9))
+
+    def test_mouse_path_rejects_non_movement_payloads(self):
+        with self.assertRaisesRegex(ProtocolError, "bad_field"):
+            parse_command(
+                encoded(
+                    op="mouse_path",
+                    samples=[{"dx": 1, "dy": 0, "button": "left"}],
+                )
+            )
+
+    def test_mouse_path_rejects_bool_and_out_of_range_values(self):
+        for samples in ([[True, 0, 0]], [[0, -128, 0]], [[0, 0, 128]]):
+            with self.subTest(samples=samples), self.assertRaisesRegex(
+                ProtocolError, "bad_range"
+            ):
+                parse_command(encoded(op="mouse_path", samples=samples))
 
     def test_overlong_line(self):
         with self.assertRaisesRegex(ProtocolError, "line_too_long"):

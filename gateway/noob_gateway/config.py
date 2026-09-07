@@ -62,6 +62,8 @@ class VideoProfile:
     max_frame_bytes: int
     validated: bool
     pixel_format: str = "MJPG"
+    control_mode: bool = False
+    mmap_buffers: int = 4
 
     def public_view(self) -> dict[str, Any]:
         return {
@@ -73,6 +75,7 @@ class VideoProfile:
             "pixel_format": self.pixel_format,
             "max_frame_bytes": self.max_frame_bytes,
             "validated": self.validated,
+            "control_mode": self.control_mode,
         }
 
     def requested_view(self) -> dict[str, Any]:
@@ -99,6 +102,17 @@ DEFAULT_VIDEO_PROFILES = (
         fps=30,
         max_frame_bytes=1_843_200,
         validated=False,
+    ),
+    VideoProfile(
+        mode_id="720p60-control",
+        label="Control Mode - 1280 x 720 - 60 fps",
+        width=1280,
+        height=720,
+        fps=60,
+        max_frame_bytes=1_843_200,
+        validated=False,
+        control_mode=True,
+        mmap_buffers=2,
     ),
     VideoProfile(
         mode_id="1080p30",
@@ -330,13 +344,15 @@ def _video_profiles(
             "pixel_format",
             "max_frame_bytes",
             "validated",
+            "control_mode",
+            "mmap_buffers",
         }
         unknown = set(raw) - allowed
         if unknown:
             raise ConfigError(
                 f"unknown {prefix} keys: {', '.join(sorted(unknown))}"
             )
-        required = allowed - {"pixel_format"}
+        required = allowed - {"pixel_format", "control_mode", "mmap_buffers"}
         missing = required - set(raw)
         if missing:
             raise ConfigError(
@@ -378,8 +394,19 @@ def _video_profiles(
                 pixel_format=pixel_format,
                 max_frame_bytes=max_frame_bytes,
                 validated=_boolean(raw["validated"], f"{prefix}.validated"),
+                control_mode=_boolean(
+                    raw.get("control_mode", False), f"{prefix}.control_mode"
+                ),
+                mmap_buffers=_integer(
+                    raw.get("mmap_buffers", 4),
+                    f"{prefix}.mmap_buffers",
+                    2,
+                    8,
+                ),
             )
         )
+    if sum(profile.control_mode for profile in profiles) > 1:
+        raise ConfigError("video.profiles may mark at most one control_mode")
     return tuple(profiles)
 
 

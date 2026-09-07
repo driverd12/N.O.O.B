@@ -9,6 +9,8 @@ interface FrameFeed {
 }
 
 export const STREAM_RETRY_MS = 2_000;
+export const FRAME_FALLBACK_IDLE_MS = 400;
+export const FRAME_FALLBACK_CONTROL_MS = 16;
 
 export function useFrameFeed(
   authenticated: boolean,
@@ -16,16 +18,21 @@ export function useFrameFeed(
   streamGeneration: number,
   viewerCount: number | null,
   source: "target" | "environment" = "target",
+  controlModeActive = false,
 ): FrameFeed {
   const [usingFrameFallback, setUsingFrameFallback] = useState(false);
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   const [streamAttempt, setStreamAttempt] = useState(0);
   const previousFrameUrl = useRef<string | null>(null);
+  const previousFrameIdentity = useRef<{ generation: number | null; sequence: number } | null>(null);
+  const forceLatestFrame = authenticated && source === "target" && controlModeActive;
+  const useLatestFrame = usingFrameFallback || forceLatestFrame;
 
   useEffect(() => {
     setUsingFrameFallback(false);
     setFrameUrl(null);
     setStreamAttempt(0);
+    previousFrameIdentity.current = null;
     if (previousFrameUrl.current !== null) {
       URL.revokeObjectURL(previousFrameUrl.current);
       previousFrameUrl.current = null;
@@ -39,6 +46,7 @@ export function useFrameFeed(
     if (
       !authenticated ||
       streamUrl.length === 0 ||
+      forceLatestFrame ||
       (!usingFrameFallback && viewerCount !== 0)
     ) return undefined;
 
@@ -47,10 +55,10 @@ export function useFrameFeed(
       setUsingFrameFallback(false);
     }, STREAM_RETRY_MS);
     return () => window.clearTimeout(timer);
-  }, [authenticated, streamAttempt, streamUrl, usingFrameFallback, viewerCount]);
+  }, [authenticated, forceLatestFrame, streamAttempt, streamUrl, usingFrameFallback, viewerCount]);
 
   useEffect(() => {
-    if (!authenticated || !usingFrameFallback) return undefined;
+    if (!authenticated || !useLatestFrame) return undefined;
     let cancelled = false;
     let timer: number | undefined;
 
@@ -58,6 +66,21 @@ export function useFrameFeed(
       try {
         const frame = await noobApi.frame(source);
         if (cancelled) return;
+        if (frame.generation !== null && frame.generation !== streamGeneration) return;
+        if (frame.sequence !== null) {
+          const identity = previousFrameIdentity.current;
+          if (
+            identity !== null &&
+            identity.generation === frame.generation &&
+            identity.sequence === frame.sequence
+          ) return;
+          // Requests are strictly sequential, so a lower sequence is a
+          // gateway restart epoch rather than an out-of-order response.
+          previousFrameIdentity.current = {
+            generation: frame.generation,
+            sequence: frame.sequence,
+          };
+        }
         const bytes = new Uint8Array(frame.bytes.byteLength);
         bytes.set(frame.bytes);
         const url = URL.createObjectURL(new Blob([bytes.buffer], { type: frame.contentType }));
@@ -68,7 +91,12 @@ export function useFrameFeed(
       } catch {
         // The status surface reports degradation; frame bytes and errors are never logged.
       } finally {
-        if (!cancelled) timer = window.setTimeout(poll, 400);
+        if (!cancelled) {
+          timer = window.setTimeout(
+            poll,
+            controlModeActive ? FRAME_FALLBACK_CONTROL_MS : FRAME_FALLBACK_IDLE_MS,
+          );
+        }
       }
     };
 
@@ -77,7 +105,7 @@ export function useFrameFeed(
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [authenticated, source, usingFrameFallback]);
+  }, [authenticated, controlModeActive, source, streamGeneration, useLatestFrame]);
 
   useEffect(
     () => () => {
@@ -95,8 +123,8 @@ export function useFrameFeed(
     : null;
 
   return {
-    imageSource: usingFrameFallback ? frameUrl : streamSource,
-    usingFrameFallback,
+    imageSource: useLatestFrame ? frameUrl : streamSource,
+    usingFrameFallback: useLatestFrame,
     markStreamFailed,
     resetStream,
   };

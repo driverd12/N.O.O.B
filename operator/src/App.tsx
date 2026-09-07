@@ -77,6 +77,7 @@ export default function App() {
     streamGeneration,
     viewerCount,
     source,
+    source === "target" && operator.claimed,
   );
 
   useEffect(() => {
@@ -273,7 +274,15 @@ export default function App() {
           claimed={operator.claimed}
           claimBlocked={
             sourceBusy ||
-            operator.localInputBusy
+            operator.localInputBusy ||
+            operator.videoModeBusy ||
+            (operator.status?.control.active === true &&
+              operator.status?.local_input.armed !== true &&
+              operator.status?.local_input.exclusive_grab !== true) ||
+            operator.status?.control.release_required === true ||
+            operator.status?.video.state === "switching" ||
+            operator.status?.video.state === "rolling_back" ||
+            (operator.controlModeEnabled && operator.controlModeProfile === null)
           }
           leaseRemainingMs={operator.leaseRemainingMs}
           onClaim={() => {
@@ -297,6 +306,9 @@ export default function App() {
           modes={operator.videoModes}
           busy={operator.videoModeBusy}
           error={operator.videoModeError}
+          controlModeEnabled={operator.controlModeEnabled}
+          controlModeActive={operator.controlModeActive}
+          controlModeProfile={operator.controlModeProfile}
           disabled={
             operator.connection !== "live" ||
             operator.status === null ||
@@ -307,6 +319,7 @@ export default function App() {
             operator.status?.local_input.exclusive_grab === true
           }
           onChange={(modeId) => void operator.switchVideoMode(modeId)}
+          onControlModeChange={operator.setControlModeEnabled}
         />
         <ModeSwitch mode={operator.mode} onChange={operator.setMode} />
         <InputControls

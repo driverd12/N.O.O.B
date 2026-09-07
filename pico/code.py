@@ -18,6 +18,7 @@ FIRMWARE_VERSION = "0.2.0"
 DEFAULT_WATCHDOG_MS = 2000
 MAX_HELD_SECONDS = 10.0
 RESPONSE_CACHE_SIZE = 16
+CAPABILITIES = ("keyboard", "mouse", "mouse_path_v1")
 
 KEYCODES = {
     "A": Keycode.A, "B": Keycode.B, "C": Keycode.C, "D": Keycode.D,
@@ -118,7 +119,7 @@ def _ready():
             "kind": "event",
             "event": "ready",
             "fw": FIRMWARE_VERSION,
-            "caps": ["keyboard", "mouse"],
+            "caps": list(CAPABILITIES),
             "max_line": MAX_LINE_BYTES,
         }
     )
@@ -138,14 +139,20 @@ def _cache_put(sid, sequence, response):
 
 
 def _ack(command):
-    response = _write_object(
-        {
-            "v": 1,
-            "kind": "ack",
-            "sid": command["sid"],
-            "seq": command["seq"],
-        }
-    )
+    payload = {
+        "v": 1,
+        "kind": "ack",
+        "sid": command["sid"],
+        "seq": command["seq"],
+    }
+    # Session ACK capability negotiation is deterministic even when the host
+    # opens the UART after the one-shot ready event. Older hosts ignore this
+    # bounded optional metadata; newer hosts fall back when older firmware
+    # omits it.
+    if command["op"] == "session":
+        payload["fw"] = FIRMWARE_VERSION
+        payload["caps"] = list(CAPABILITIES)
+    response = _write_object(payload)
     _cache_put(command["sid"], command["seq"], response)
 
 
@@ -240,6 +247,13 @@ def _execute(command):
         _ack(command)
     elif op == "mouse_move":
         mouse.move(x=command["dx"], y=command["dy"], wheel=command["wheel"])
+        _ack(command)
+    elif op == "mouse_path":
+        # One validated command produces a bounded ordered run of HID reports
+        # and one ACK. The response cache makes an identical SID/sequence retry
+        # observational only, so a lost ACK cannot replay pointer movement.
+        for dx, dy, wheel in command["samples"]:
+            mouse.move(x=dx, y=dy, wheel=wheel)
         _ack(command)
     elif op == "mouse_button":
         name = command["button"]

@@ -25,6 +25,14 @@ Acceptance separates transport evidence from visible target behavior.
   the last validated mode rolls back with fresh-frame proof.
 - For every higher-resolution profile, run a 30–60 minute closed-case soak on
   the actual hub topology before treating enumeration as reliable operation.
+- Enter the designated Control Mode through control acquisition, not a separate
+  unowned client-side switch. Require 1280×720 MJPEG at 60 fps, two MMAP
+  buffers, and a fresh matching frame before the lease is issued. Release HID,
+  then require restoration of the exact previous mode.
+- Measure displayed control latency separately from capture throughput. Record
+  at least pointer-action-to-visible-frame median, p95, and maximum values over
+  the real SSH tunnel; do not label a 60 fps capture count as glass-to-glass
+  latency.
 
 ## UART and Pico
 
@@ -35,9 +43,12 @@ Acceptance separates transport evidence from visible target behavior.
   keys, out-of-range mouse movement, and stale sessions.
 - Replay one identical `(sid, seq)` request and prove it does not repeat the HID
   action.
-- Send one maximum bounded aggregate movement and verify it becomes no more than
-  eight signed-byte UART reports, all reports are acknowledged, component sums
-  equal the request, and any lost ACK is retried with the same `(sid, seq)`.
+- With a legacy capability response, send one maximum bounded aggregate
+  movement and verify it becomes no more than eight signed-byte UART reports,
+  all reports are acknowledged, and component sums equal the request.
+- With `mouse_path_v1` negotiated, require the same movement to use one bounded
+  path of no more than eight signed-byte samples and one ACK. Drop that ACK,
+  retry the identical `(sid, seq)`, and prove the movement is not replayed.
 - Replug the verified FT232H and confirm its sysfs `latency_timer` returns to
   `1` without relying on a volatile `ttyUSBN` name.
 
@@ -54,6 +65,27 @@ Use a new blank TextEdit document. Do not test destructive shortcuts.
 An ACK proves only that the Pico accepted and executed a USB HID operation. The
 visible frame or target Accessibility readback is the separate acceptance proof.
 
+## Pre-boot and firmware control
+
+Perform this only during an approved maintenance window; firmware navigation
+can change persistent machine state.
+
+- Start with all input released, then cold-boot or restart the target into its
+  firmware setup or one-time boot menu using the vendor-documented key.
+- Require a visible pre-OS frame through HDMI capture. A Windows desktop frame
+  or target-side software readback is not evidence for this step.
+- Prove arrow keys, Tab where supported, Enter, and Escape through the Pico's
+  USB keyboard interface. Use a read-only information page or cancel path; do
+  not save firmware changes during the initial acceptance run.
+- Where the firmware exposes a pointer, prove bounded movement and a harmless
+  click. Treat keyboard-only firmware as supported when keyboard control passes;
+  lack of a firmware mouse cursor is not an HID failure.
+- Power-cycle once more and prove the Pico enumerates early enough to repeat the
+  boot-menu entry. Record target model, firmware revision, USB port, hub/cable
+  topology, and whether USB legacy/fast-boot settings affect enumeration.
+- Repeat the input-release failure tests while the target is pre-OS. Never infer
+  BIOS/UEFI support from successful Windows, macOS, or Linux control alone.
+
 ## Built-in uConsole controls
 
 - Resolve the exact keyboard and pointer links under `/dev/input/by-id` and
@@ -62,8 +94,15 @@ visible frame or target Accessibility readback is the separate acceptance proof.
 - Confirm `noob-gateway.service` has the `input` supplementary group.
 - Before arm, prove the uConsole keyboard and trackball still control only the
   local appliance and `local_input.armed` is false.
-- Authenticated-arm local input. Confirm both devices report an exclusive grab
-  and one shared controller lease is used after the first physical event.
+- Authenticated-arm local input with the exact Control Mode ID and current video
+  generation. Require the fresh matching frame before both devices report an
+  exclusive grab. If no Control Mode is configured, prove the `{}` compatibility
+  arm instead. Confirm one shared controller lease is used after the first
+  physical event.
+- Let the 750 ms local event lease go idle. Require a confirmed HID release,
+  continued physical evdev arm, and no restoration of the previous capture
+  profile. Then explicitly disarm and require HID release before restoration of
+  that exact profile.
 - Type a benign nonce with the built-in keyboard. Confirm exact target-visible
   characters, Shift/modifier behavior, Backspace, Enter, and arrow keys through
   the HDMI frame. Holding a key must rely on target-side repeat, not duplicate
@@ -91,6 +130,17 @@ visible frame or target Accessibility readback is the separate acceptance proof.
 - While a uConsole key is held, unplug either local evdev device (or stop the
   service) and verify `release_all`, disarm, and no automatic re-arm after the
   device reconnects.
+- Cancel a remote Control Mode claim and a local Control Mode arm once while the
+  V4L2 switch is in flight and once while the ownership operation is completing.
+  Require the hardware transition to settle, the prior profile to roll back,
+  no undisclosed lease or late evdev arm, and a cleared transition reservation.
+- Inject one rollback failure during that cancellation. Require a retained
+  recovery obligation that blocks every legacy and atomic claim/arm until a
+  later bounded restore succeeds. After recovery, prove exactly one new owner
+  can acquire control.
+- Inject one post-release restore failure. Require the disarm response to report
+  a typed Control Mode restore failure while the lease remains inactive and HID
+  remains confirmed released.
 
 ## Network and logging
 

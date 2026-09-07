@@ -531,7 +531,7 @@ class V4L2Capture:
                 f"pixelformat={profile.pixel_format}"
             ),
             f"--set-parm={profile.fps}",
-            "--stream-mmap=4",
+            f"--stream-mmap={profile.mmap_buffers}",
             "--stream-to=-",
             "--stream-count=0",
         )

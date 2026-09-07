@@ -46,6 +46,20 @@ pixel_format = "MJPG"
 max_frame_bytes = 1843200
 validated = true
 
+# Live-proven on the reference MacroSilicon capture appliance: 600/600 fresh
+# 1280x720 MJPEG frames in 10.129 seconds (60.03 fps), using two mmap buffers.
+[[video.profiles]]
+mode_id = "720p60-control"
+label = "Control Mode - 1280 x 720 - 60 fps"
+width = 1280
+height = 720
+fps = 60
+pixel_format = "MJPG"
+max_frame_bytes = 1843200
+validated = true
+control_mode = true
+mmap_buffers = 2
+
 [[video.profiles]]
 mode_id = "1080p30"
 label = "1920 x 1080 - 30 fps"

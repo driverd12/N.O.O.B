@@ -66,6 +66,30 @@ const VIDEO: VideoStatus = {
 };
 
 describe("CaptureOutputControl", () => {
+  it("shows the selected low-latency profile and exposes the Control Mode preference", () => {
+    const onControlModeChange = vi.fn();
+    render(
+      <CaptureOutputControl
+        video={VIDEO}
+        modes={MODES}
+        disabled={false}
+        busy={false}
+        error={null}
+        controlModeEnabled
+        controlModeActive
+        controlModeProfile={MODES[0]}
+        onChange={vi.fn()}
+        onControlModeChange={onControlModeChange}
+      />,
+    );
+
+    expect(screen.getByText("Control Mode")).toBeVisible();
+    expect(screen.getByText("Active")).toBeVisible();
+    expect(screen.getByText(/Uses HD for takeover, then restores this profile/)).toBeVisible();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Low-latency Control Mode" }));
+    expect(onControlModeChange).toHaveBeenCalledWith(false);
+  });
+
   it("shows only validated profiles and reports requested versus negotiated output", () => {
     render(
       <CaptureOutputControl
@@ -74,7 +98,11 @@ describe("CaptureOutputControl", () => {
         disabled={false}
         busy={false}
         error={null}
+        controlModeEnabled
+        controlModeActive={false}
+        controlModeProfile={MODES[0]}
         onChange={vi.fn()}
+        onControlModeChange={vi.fn()}
       />,
     );
 
@@ -95,7 +123,11 @@ describe("CaptureOutputControl", () => {
         disabled={false}
         busy={false}
         error={null}
+        controlModeEnabled
+        controlModeActive={false}
+        controlModeProfile={MODES[0]}
         onChange={onChange}
+        onControlModeChange={vi.fn()}
       />,
     );
     const select = screen.getByLabelText("Profile") as HTMLSelectElement;
@@ -110,7 +142,11 @@ describe("CaptureOutputControl", () => {
         disabled
         busy={false}
         error={null}
+        controlModeEnabled
+        controlModeActive={false}
+        controlModeProfile={MODES[0]}
         onChange={onChange}
+        onControlModeChange={vi.fn()}
       />,
     );
     expect(screen.getByLabelText("Profile")).toBeDisabled();
@@ -124,7 +160,11 @@ describe("CaptureOutputControl", () => {
         disabled={false}
         busy={false}
         error={null}
+        controlModeEnabled
+        controlModeActive={false}
+        controlModeProfile={MODES[0]}
         onChange={vi.fn()}
+        onControlModeChange={vi.fn()}
       />,
     );
 
@@ -140,7 +180,11 @@ describe("CaptureOutputControl", () => {
         disabled
         busy={false}
         error={null}
+        controlModeEnabled
+        controlModeActive={false}
+        controlModeProfile={MODES[0]}
         onChange={vi.fn()}
+        onControlModeChange={vi.fn()}
       />,
     );
 

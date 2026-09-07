@@ -83,6 +83,48 @@ describe("GatewayClient local input", () => {
 });
 
 describe("GatewayClient capture output", () => {
+  it("validates and returns frame sequence and generation metadata", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "image/jpeg",
+          "X-NOOB-Frame-Sequence": "42",
+          "X-NOOB-Video-Generation": "7",
+        },
+      },
+    )));
+    const client = new GatewayClient("http://127.0.0.1:18765");
+    client.setToken(TOKEN);
+
+    await expect(client.frame()).resolves.toMatchObject({
+      sequence: 42,
+      generation: 7,
+      contentType: "image/jpeg",
+    });
+  });
+
+  it("rejects malformed frame identity metadata", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "image/jpeg",
+          "X-NOOB-Frame-Sequence": "4e2",
+          "X-NOOB-Video-Generation": "7",
+        },
+      },
+    )));
+    const client = new GatewayClient("http://127.0.0.1:18765");
+    client.setToken(TOKEN);
+
+    await expect(client.frame()).rejects.toMatchObject({
+      publicError: { code: "invalid_frame_metadata", status: 200 },
+    });
+  });
+
   it("lists profiles and sends a bounded optimistic-generation switch request without a lease", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({
@@ -358,10 +400,61 @@ describe("GatewayClient environmental camera", () => {
 });
 
 describe("GatewayClient lease ownership", () => {
+  it("sends the atomic Control Mode claim envelope and normalizes confirmed mode state", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({
+      ok: true,
+      lease: LEASE,
+      ttl_ms: 5_000,
+      video: { ready: true, generation: 9, active_mode_id: "720p60-control" },
+      control_mode: { active: true, restore_mode_id: "1440p30" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GatewayClient("http://127.0.0.1:18765");
+    client.setToken(TOKEN);
+
+    const result = await client.claim({
+      controlModeId: "720p60-control",
+      expectedVideoGeneration: 8,
+    });
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("http://127.0.0.1:18765/api/v1/control/claim");
+    expect(JSON.parse(String(init.body))).toEqual({
+      control_mode_id: "720p60-control",
+      expected_video_generation: 8,
+    });
+    expect(result).toMatchObject({
+      ttlMs: 5_000,
+      video: { active_mode_id: "720p60-control" },
+      controlMode: { active: true, restoreModeId: "1440p30" },
+    });
+    expect(client.hasLease).toBe(true);
+  });
+
+  it("rejects malformed Control Mode claims before network I/O", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GatewayClient("http://127.0.0.1:18765");
+    client.setToken(TOKEN);
+
+    await expect(client.claim({
+      controlModeId: "../../unsafe",
+      expectedVideoGeneration: 8,
+    })).rejects.toMatchObject({
+      publicError: { code: "invalid_control_mode_request" },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("exposes ownership without exposing the lease value and releases through the scoped endpoint", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ ok: true, lease: LEASE, ttl_ms: 5_000 }))
-      .mockResolvedValueOnce(jsonResponse({ ok: true, released: true }));
+      .mockResolvedValueOnce(jsonResponse({
+        ok: true,
+        released: true,
+        video: { ready: true, generation: 10, active_mode_id: "1440p30" },
+        control_mode: { active: false, restore_mode_id: null },
+      }));
     vi.stubGlobal("fetch", fetchMock);
     const client = new GatewayClient("http://127.0.0.1:18765");
     client.setToken(TOKEN);
@@ -369,12 +462,56 @@ describe("GatewayClient lease ownership", () => {
     expect(client.hasLease).toBe(false);
     await client.claim();
     expect(client.hasLease).toBe(true);
-    await client.release();
+    const released = await client.release();
     expect(client.hasLease).toBe(false);
+    expect(released).toMatchObject({
+      video: { active_mode_id: "1440p30" },
+      controlMode: { active: false, restoreModeId: null },
+    });
 
     const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
     expect(url).toBe("http://127.0.0.1:18765/api/v1/control/release");
     expect(new Headers(init.headers).get("X-NOOB-Lease")).toBe(LEASE);
+  });
+
+  it("retains the scoped lease across an unconfirmed release so it can be retried", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ ok: true, lease: LEASE, ttl_ms: 5_000 }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, released: false }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true, released: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GatewayClient("http://127.0.0.1:18765");
+    client.setToken(TOKEN);
+    await client.claim();
+
+    await expect(client.release()).rejects.toMatchObject({
+      publicError: { code: "invalid_release_response" },
+    });
+    expect(client.hasLease).toBe(true);
+
+    await expect(client.release()).resolves.toMatchObject({ released: true });
+    expect(client.hasLease).toBe(false);
+    const retryHeaders = new Headers((fetchMock.mock.calls[2][1] as RequestInit).headers);
+    expect(retryHeaders.get("X-NOOB-Lease")).toBe(LEASE);
+  });
+
+  it("rejects an active Control Mode release response and preserves the scoped lease", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ ok: true, lease: LEASE, ttl_ms: 5_000 }))
+      .mockResolvedValueOnce(jsonResponse({
+        ok: true,
+        released: true,
+        control_mode: { active: true, restore_mode_id: "720p20" },
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new GatewayClient("http://127.0.0.1:18765");
+    client.setToken(TOKEN);
+    await client.claim();
+
+    await expect(client.release()).rejects.toMatchObject({
+      publicError: { code: "invalid_release_response" },
+    });
+    expect(client.hasLease).toBe(true);
   });
 
   it("clears local ownership when the bearer token is cleared", async () => {

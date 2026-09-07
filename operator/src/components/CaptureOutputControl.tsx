@@ -12,7 +12,11 @@ interface CaptureOutputControlProps {
   disabled: boolean;
   busy: boolean;
   error: string | null;
+  controlModeEnabled: boolean;
+  controlModeActive: boolean;
+  controlModeProfile: VideoMode | null;
   onChange(modeId: string): void;
+  onControlModeChange(enabled: boolean): void;
 }
 
 function signalLabel(signal: VideoSignal): string {
@@ -33,7 +37,11 @@ export function CaptureOutputControl({
   disabled,
   busy,
   error,
+  controlModeEnabled,
+  controlModeActive,
+  controlModeProfile,
   onChange,
+  onControlModeChange,
 }: CaptureOutputControlProps) {
   const validatedModes = modes.filter((mode) => mode.validated);
   const requested = video?.requested ?? null;
@@ -50,6 +58,34 @@ export function CaptureOutputControl({
             : "Manual"}
         </span>
       </div>
+      <label className={`control-mode-option ${controlModeActive ? "control-mode-option--active" : ""}`}>
+        <input
+          type="checkbox"
+          checked={controlModeEnabled}
+          disabled={disabled || busy}
+          onChange={(event) => onControlModeChange(event.target.checked)}
+          aria-label="Low-latency Control Mode"
+        />
+        <span className="control-mode-option__copy">
+          <strong>Control Mode</strong>
+          <small>
+            {controlModeProfile === null
+              ? "Waiting for a validated low-latency profile."
+              : `Uses ${controlModeProfile.label} for takeover, then restores this profile.`}
+          </small>
+        </span>
+        <span className="control-mode-option__state">
+          {busy && controlModeActive
+            ? "Restoring"
+            : busy && controlModeEnabled
+              ? "Entering"
+              : controlModeActive
+            ? "Active"
+            : controlModeProfile === null
+              ? "Unavailable"
+              : controlModeEnabled ? "Ready" : "Off"}
+        </span>
+      </label>
       <label className="capture-output-select-label" htmlFor="capture-output-mode">
         Profile
       </label>

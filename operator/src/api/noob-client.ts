@@ -1,4 +1,5 @@
 import type {
+  GatewayClaimOptions,
   GatewayConfigView,
   GatewayInputCommand,
   GatewayStatus,
@@ -114,8 +115,8 @@ export const noobApi = {
     return guarded(() => bridge().setVideoMode(modeId, expectedGeneration));
   },
 
-  claim() {
-    return guarded(() => bridge().claimControl());
+  claim(options?: GatewayClaimOptions) {
+    return guarded(() => bridge().claimControl(options));
   },
 
   renew() {

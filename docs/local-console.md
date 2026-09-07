@@ -36,6 +36,16 @@ local or remote HID owns control. Target HDMI timing cannot be queried through
 the reference adapter, so the operator selects output manually. The UI never
 equates a “4K input” product label with 3840 × 2160 capture output.
 
+When exactly one catalog profile is explicitly marked **Control Mode**, one
+press of **ARM LOCAL CONTROL** submits that profile and the current video
+generation with the arm request. The gateway proves a fresh low-latency frame
+before grabbing the keyboard and trackball. Ordinary idle HID release keeps
+that profile active while the physical controls remain armed; confirmed local
+disarm restores the previous Capture Output. If no profile is marked, the
+console uses the compatible legacy arm request without inventing a mode from
+dimensions or frame rate. A lost or ambiguous arm response is never replayed:
+the console requests a scoped local disarm and requires a fresh operator action.
+
 ## Environment camera and microSD
 
 Choose **ENVIRONMENT CAMERA** to use the ESP32-CAM view. The camera badge keeps

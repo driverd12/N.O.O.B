@@ -10,6 +10,7 @@ import json
 VERSION = 1
 MAX_LINE_BYTES = 1024
 MAX_SEQUENCE = 0xFFFFFFFF
+MAX_MOUSE_PATH_SAMPLES = 8
 KEY_NAMES = frozenset(
     (
         "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
@@ -124,6 +125,16 @@ def parse_command(raw_line):
         for name in ("dx", "dy", "wheel"):
             value = obj[name]
             if not _is_int(value) or value < -127 or value > 127:
+                raise ProtocolError("bad_range")
+    elif op == "mouse_path":
+        _require_exact_fields(obj, ("v", "sid", "seq", "op", "samples"))
+        samples = obj["samples"]
+        if not isinstance(samples, list) or not 1 <= len(samples) <= MAX_MOUSE_PATH_SAMPLES:
+            raise ProtocolError("bad_range")
+        for sample in samples:
+            if not isinstance(sample, list) or len(sample) != 3:
+                raise ProtocolError("bad_field")
+            if any(not _is_int(value) or value < -127 or value > 127 for value in sample):
                 raise ProtocolError("bad_range")
     elif op == "mouse_button":
         _require_exact_fields(obj, ("v", "sid", "seq", "op", "button", "event"))

@@ -1,6 +1,8 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
+  GatewayClaimOptions,
+  GatewayClaimResult,
   GatewayLocalInputResult,
   GatewayStatus,
   LocalInputStatus,
@@ -98,6 +100,7 @@ function mockBridge(initialStatus: GatewayStatus = gatewayStatus()): NoobBridge 
       bytes: new Uint8Array(),
       contentType: "image/jpeg" as const,
       sequence: null,
+      generation: null,
     })),
     getVideoModes: vi.fn(async () => ({
       ok: true as const,
@@ -116,6 +119,7 @@ function mockBridge(initialStatus: GatewayStatus = gatewayStatus()): NoobBridge 
           pixel_format: "MJPG",
           max_frame_bytes: 2_097_152,
           validated: true,
+          control_mode: true,
         },
         {
           id: "unvalidated",
@@ -160,7 +164,19 @@ function mockBridge(initialStatus: GatewayStatus = gatewayStatus()): NoobBridge 
         fps: 30,
       },
     })),
-    claimControl: vi.fn(async () => ({ ok: true as const, ttlMs: 5_000 })),
+    claimControl: vi.fn(async (options?: GatewayClaimOptions) => ({
+      ok: true as const,
+      ttlMs: 5_000,
+      ...(options === undefined ? {} : {
+        video: {
+          ...initialStatus.video,
+          active_mode_id: options.controlModeId,
+          generation: options.expectedVideoGeneration + 1,
+          ready: true,
+        },
+        controlMode: { active: true, restoreModeId: initialStatus.video.active_mode_id },
+      }),
+    })),
     renewControl: vi.fn(async () => ({ ok: true as const, ttlMs: 5_000 })),
     releaseControl: vi.fn(async () => ({ ok: true as const, released: true })),
     sendInput: vi.fn(async () => ({ ok: true as const })),
@@ -242,7 +258,7 @@ function installPointerLockHarness() {
 
 describe("one-click direct control", () => {
   it("requests pointer lock in the trusted click turn, then enables human keyboard and pointer capture after claim", async () => {
-    let resolveClaim!: (value: { ok: true; ttlMs: number }) => void;
+    let resolveClaim!: (value: GatewayClaimResult) => void;
     const bridge = mockBridge();
     vi.mocked(bridge.claimControl).mockReturnValueOnce(new Promise((resolve) => {
       resolveClaim = resolve;
@@ -272,7 +288,12 @@ describe("one-click direct control", () => {
     expect(result.current.pointerCapture).toBe(false);
 
     await act(async () => {
-      resolveClaim({ ok: true, ttlMs: 5_000 });
+      resolveClaim({
+        ok: true,
+        ttlMs: 5_000,
+        video: { ...gatewayStatus().video, generation: 5 },
+        controlMode: { active: true, restoreModeId: "hd" },
+      });
       await takePromise;
     });
 
@@ -281,6 +302,11 @@ describe("one-click direct control", () => {
     expect(result.current.keyboardCapture).toBe(true);
     expect(result.current.pointerCapture).toBe(true);
     expect(result.current.pointerLocked).toBe(true);
+    expect(result.current.controlModeActive).toBe(true);
+    expect(bridge.claimControl).toHaveBeenCalledWith({
+      controlModeId: "hd",
+      expectedVideoGeneration: 4,
+    });
     unmount();
   });
 
@@ -298,7 +324,156 @@ describe("one-click direct control", () => {
     expect(result.current.keyboardCapture).toBe(false);
     expect(result.current.pointerCapture).toBe(false);
     expect(result.current.pointerLocked).toBe(false);
-    expect(result.current.lastAction).toBe("Control unavailable");
+    expect(result.current.lastAction).toBe("Control Mode unavailable");
+    unmount();
+  });
+
+  it("claims Control Mode atomically and installs the gateway-restored profile on release", async () => {
+    const initial = gatewayStatus();
+    initial.video = {
+      ...initial.video,
+      active_mode_id: "full-hd",
+      requested: {
+        id: "full-hd",
+        label: "Full HD",
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        pixel_format: "MJPG",
+        max_frame_bytes: 4_194_304,
+      },
+    };
+    const bridge = mockBridge(initial);
+    vi.mocked(bridge.claimControl).mockResolvedValueOnce({
+      ok: true,
+      ttlMs: 5_000,
+      video: { ...initial.video, generation: 5, active_mode_id: "hd", ready: true },
+      controlMode: { active: true, restoreModeId: "full-hd" },
+    });
+    vi.mocked(bridge.releaseControl).mockResolvedValueOnce({
+      ok: true,
+      released: true,
+      video: { ...initial.video, generation: 6, active_mode_id: "full-hd", ready: true },
+      controlMode: { active: false, restoreModeId: null },
+    });
+    const pointerLock = installPointerLockHarness();
+    const { result, unmount } = await renderController(bridge);
+
+    await act(() => result.current.takeDirectControl(pointerLock.target));
+
+    expect(bridge.claimControl).toHaveBeenCalledWith({
+      controlModeId: "hd",
+      expectedVideoGeneration: 4,
+    });
+    expect(bridge.setVideoMode).not.toHaveBeenCalled();
+    expect(result.current.controlModeActive).toBe(true);
+    expect(result.current.status?.video.active_mode_id).toBe("hd");
+    expect(result.current.streamGeneration).toBe(5);
+
+    await act(() => result.current.releaseControl());
+
+    expect(result.current.controlModeActive).toBe(false);
+    expect(result.current.status?.video.active_mode_id).toBe("full-hd");
+    expect(result.current.streamGeneration).toBe(6);
+    unmount();
+  });
+
+  it("does not claim when the gateway exposes no explicit Control Mode profile", async () => {
+    const bridge = mockBridge();
+    vi.mocked(bridge.getVideoModes).mockResolvedValue({
+      ok: true,
+      generation: 4,
+      active_mode_id: "hd",
+      requested: gatewayStatus().video.requested,
+      negotiated: gatewayStatus().video.negotiated,
+      state: "ready",
+      modes: [{
+        id: "hd",
+        label: "HD",
+        width: 1280,
+        height: 720,
+        fps: 30,
+        pixel_format: "MJPG",
+        max_frame_bytes: 2_097_152,
+        validated: true,
+      }],
+    });
+    const pointerLock = installPointerLockHarness();
+    const { result, unmount } = await renderController(bridge);
+
+    await act(() => result.current.takeDirectControl(pointerLock.target));
+
+    expect(bridge.claimControl).not.toHaveBeenCalled();
+    expect(pointerLock.exitPointerLock).toHaveBeenCalledOnce();
+    expect(result.current.videoModeError).toBe("control_mode_profile_unavailable");
+    expect(result.current.lastAction).toBe("Control Mode unavailable");
+    unmount();
+  });
+
+  it("fails closed with a global release when an atomic claim result is ambiguous", async () => {
+    const bridge = mockBridge();
+    vi.mocked(bridge.claimControl).mockRejectedValueOnce(
+      new Error('Error invoking remote method: {"code":"control_claim_unconfirmed","status":null}'),
+    );
+    const pointerLock = installPointerLockHarness();
+    const { result, unmount } = await renderController(bridge);
+
+    await act(() => result.current.takeDirectControl(pointerLock.target));
+
+    expect(bridge.releaseAll).toHaveBeenCalledOnce();
+    expect(bridge.releaseControl).not.toHaveBeenCalled();
+    expect(pointerLock.exitPointerLock).toHaveBeenCalledOnce();
+    expect(result.current.claimed).toBe(false);
+    expect(result.current.lastAction).toBe("Control Mode unavailable");
+    unmount();
+  });
+
+  it("latches release pending and blocks another takeover when ambiguous-claim cleanup is unconfirmed", async () => {
+    const bridge = mockBridge();
+    vi.mocked(bridge.claimControl).mockRejectedValueOnce(new Error("claim response lost"));
+    vi.mocked(bridge.releaseAll).mockRejectedValueOnce(new Error("release response lost"));
+    const pointerLock = installPointerLockHarness();
+    const { result, unmount } = await renderController(bridge);
+
+    await act(() => result.current.takeDirectControl(pointerLock.target));
+
+    expect(bridge.releaseAll).toHaveBeenCalledOnce();
+    expect(result.current.status?.control).toMatchObject({
+      active: true,
+      release_required: true,
+    });
+    expect(result.current.lastAction).toBe("Release pending");
+
+    await act(() => result.current.takeDirectControl(pointerLock.target));
+    expect(bridge.claimControl).toHaveBeenCalledOnce();
+    expect(pointerLock.requestPointerLock).toHaveBeenCalledOnce();
+    unmount();
+  });
+
+  it("keeps HID released while surfacing a failed capture restore after ambiguous claim cleanup", async () => {
+    const bridge = mockBridge();
+    vi.mocked(bridge.claimControl).mockRejectedValueOnce(new Error("claim response lost"));
+    vi.mocked(bridge.releaseAll).mockResolvedValueOnce({
+      ok: true,
+      released: true,
+      video: { ...gatewayStatus().video, generation: 9, active_mode_id: "hd" },
+      controlMode: {
+        active: false,
+        restoreModeId: "full-hd",
+        restoreState: "failed",
+        error: "video_mode_rollback_failed",
+      },
+    });
+    const pointerLock = installPointerLockHarness();
+    const { result, unmount } = await renderController(bridge);
+
+    await act(() => result.current.takeDirectControl(pointerLock.target));
+
+    expect(result.current.claimed).toBe(false);
+    expect(result.current.status?.control.release_required).toBe(false);
+    expect(result.current.streamGeneration).toBe(9);
+    expect(result.current.videoModeError).toBe("video_mode_rollback_failed");
+    expect(result.current.lastAction).toBe("Input released · capture restore failed");
     unmount();
   });
 
@@ -319,6 +494,64 @@ describe("one-click direct control", () => {
     expect(result.current.keyboardCapture).toBe(false);
     expect(result.current.pointerCapture).toBe(false);
     expect(result.current.pointerLocked).toBe(false);
+    unmount();
+  });
+
+  it("escalates two unconfirmed scoped releases to the global release boundary", async () => {
+    const bridge = mockBridge();
+    vi.mocked(bridge.releaseControl)
+      .mockRejectedValueOnce(new Error("response lost"))
+      .mockRejectedValueOnce(new Error("lease uncertain"));
+    vi.mocked(bridge.releaseAll).mockResolvedValueOnce({
+      ok: true,
+      released: true,
+      video: { ...gatewayStatus().video, generation: 7, active_mode_id: "hd" },
+      controlMode: { active: false, restoreModeId: null, restoreState: "restored" },
+    });
+    const pointerLock = installPointerLockHarness();
+    const { result, unmount } = await renderController(bridge);
+
+    await act(() => result.current.takeDirectControl(pointerLock.target));
+    let confirmed = false;
+    await act(async () => {
+      confirmed = await result.current.releaseControl();
+    });
+
+    expect(confirmed).toBe(true);
+    expect(bridge.releaseControl).toHaveBeenCalledTimes(2);
+    expect(bridge.releaseAll).toHaveBeenCalledOnce();
+    expect(result.current.claimed).toBe(false);
+    expect(result.current.streamGeneration).toBe(7);
+    expect(result.current.lastAction).toBe("Control released");
+    unmount();
+  });
+
+  it("never globally releases a newer owner after scoped lease invalidation", async () => {
+    const bridge = mockBridge();
+    const newerOwner = gatewayStatus();
+    newerOwner.control = { active: true, expires_in_ms: 4_000, release_required: false };
+    const pointerLock = installPointerLockHarness();
+    const { result, unmount } = await renderController(bridge);
+
+    await act(() => result.current.takeDirectControl(pointerLock.target));
+    vi.mocked(bridge.releaseControl).mockRejectedValueOnce(
+      new Error('Error invoking remote method: {"code":"lease_invalid","status":409}'),
+    );
+    vi.mocked(bridge.getStatus).mockResolvedValueOnce(newerOwner);
+
+    let confirmed = true;
+    await act(async () => {
+      confirmed = await result.current.releaseControl();
+    });
+
+    expect(confirmed).toBe(false);
+    expect(bridge.releaseControl).toHaveBeenCalledOnce();
+    expect(bridge.releaseAll).not.toHaveBeenCalled();
+    expect(result.current.status?.control).toMatchObject({
+      active: true,
+      release_required: true,
+    });
+    expect(result.current.lastAction).toBe("Release pending");
     unmount();
   });
 
@@ -453,7 +686,7 @@ describe("one-click direct control", () => {
   });
 
   it("releases a late remote lease when the operator window blurs during claim", async () => {
-    let resolveClaim!: (value: { ok: true; ttlMs: number }) => void;
+    let resolveClaim!: (value: GatewayClaimResult) => void;
     const bridge = mockBridge();
     vi.mocked(bridge.claimControl).mockReturnValueOnce(new Promise((resolve) => {
       resolveClaim = resolve;
@@ -474,7 +707,12 @@ describe("one-click direct control", () => {
     expect(result.current.pointerCapture).toBe(false);
 
     await act(async () => {
-      resolveClaim({ ok: true, ttlMs: 5_000 });
+      resolveClaim({
+        ok: true,
+        ttlMs: 5_000,
+        video: { ...gatewayStatus().video, generation: 5 },
+        controlMode: { active: true, restoreModeId: "hd" },
+      });
       await takePromise;
     });
 
@@ -483,6 +721,47 @@ describe("one-click direct control", () => {
     expect(result.current.keyboardCapture).toBe(false);
     expect(result.current.pointerCapture).toBe(false);
     expect(result.current.pointerLocked).toBe(false);
+    unmount();
+  });
+
+  it("latches release pending when a late remote lease cannot be authoritatively cleaned up", async () => {
+    let resolveClaim!: (value: GatewayClaimResult) => void;
+    const bridge = mockBridge();
+    vi.mocked(bridge.claimControl).mockReturnValueOnce(new Promise((resolve) => {
+      resolveClaim = resolve;
+    }));
+    vi.mocked(bridge.releaseControl)
+      .mockRejectedValueOnce(new Error("scoped response lost"))
+      .mockRejectedValueOnce(new Error("scoped retry lost"));
+    vi.mocked(bridge.releaseAll).mockRejectedValueOnce(new Error("global response lost"));
+    const pointerLock = installPointerLockHarness();
+    const { result, unmount } = await renderController(bridge);
+
+    let takePromise!: Promise<void>;
+    act(() => {
+      takePromise = result.current.takeDirectControl(pointerLock.target);
+    });
+    await waitFor(() => expect(bridge.claimControl).toHaveBeenCalledOnce());
+    act(() => window.dispatchEvent(new Event("blur")));
+
+    await act(async () => {
+      resolveClaim({
+        ok: true,
+        ttlMs: 5_000,
+        video: { ...gatewayStatus().video, generation: 5 },
+        controlMode: { active: true, restoreModeId: "hd" },
+      });
+      await takePromise;
+    });
+
+    expect(bridge.releaseControl).toHaveBeenCalledTimes(2);
+    expect(bridge.releaseAll).toHaveBeenCalledOnce();
+    expect(result.current.status?.control).toMatchObject({
+      active: true,
+      release_required: true,
+    });
+    expect(result.current.lastAction).toBe("Release pending");
+    expect(result.current.claimed).toBe(false);
     unmount();
   });
 });
@@ -538,27 +817,13 @@ describe("operator local-input ownership", () => {
 
   it("does not arm local input while this Electron session owns control", async () => {
     const bridge = mockBridge();
+    const pointerLock = installPointerLockHarness();
     const { result, unmount } = await renderController(bridge);
 
-    await act(() => result.current.claimControl());
+    await act(() => result.current.takeDirectControl(pointerLock.target));
     expect(result.current.claimed).toBe(true);
     await act(() => result.current.armLocalInput());
     expect(bridge.armLocalInput).not.toHaveBeenCalled();
-    unmount();
-  });
-
-  it("blocks Electron claim while local input is armed or exclusively grabbed", async () => {
-    const bridge = mockBridge(gatewayStatus({
-      ...LOCAL_READY,
-      armed: true,
-      exclusive_grab: true,
-      disarm_reason: null,
-    }));
-    const { result, unmount } = await renderController(bridge);
-
-    await act(() => result.current.claimControl());
-    expect(bridge.claimControl).not.toHaveBeenCalled();
-    expect(result.current.claimed).toBe(false);
     unmount();
   });
 
@@ -568,13 +833,14 @@ describe("operator local-input ownership", () => {
     vi.mocked(bridge.armLocalInput).mockReturnValueOnce(new Promise((resolve) => {
       resolveArm = resolve;
     }));
+    const pointerLock = installPointerLockHarness();
     const { result, unmount } = await renderController(bridge);
 
     let armPromise!: Promise<void>;
     let claimPromise!: Promise<void>;
     act(() => {
       armPromise = result.current.armLocalInput();
-      claimPromise = result.current.claimControl();
+      claimPromise = result.current.takeDirectControl(pointerLock.target);
     });
     expect(bridge.armLocalInput).toHaveBeenCalledOnce();
     expect(bridge.claimControl).not.toHaveBeenCalled();

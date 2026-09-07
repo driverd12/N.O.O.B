@@ -169,19 +169,32 @@ function controller(
     videoModes: [],
     videoModeBusy: false,
     videoModeError: null,
+    controlModeEnabled: true,
+    controlModeActive: false,
+    controlModeProfile: {
+      id: "720p60-control",
+      label: "1280 x 720 - 60 fps",
+      width: 1280,
+      height: 720,
+      fps: 60,
+      pixel_format: "MJPG",
+      max_frame_bytes: 2_097_152,
+      validated: true,
+      control_mode: true,
+    },
     lastAction: "—",
     streamGeneration: 0,
     setAuthDialogOpen: vi.fn(),
     adoptConnection,
     bootstrapToken: vi.fn(async () => false),
     clearToken: vi.fn(async () => undefined),
-    claimControl: vi.fn(async () => undefined),
     takeDirectControl: vi.fn(async () => undefined),
     releaseControl: vi.fn(async () => true),
     emergencyRelease: vi.fn(async () => undefined),
     armLocalInput: vi.fn(async () => undefined),
     disarmLocalInput: vi.fn(async () => true),
     switchVideoMode: vi.fn(async () => undefined),
+    setControlModeEnabled: vi.fn(),
     setMode: vi.fn(),
     toggleKeyboardCapture: vi.fn(),
     togglePointerCapture: vi.fn(),
@@ -220,13 +233,11 @@ describe("App device adoption", () => {
 describe("App direct control", () => {
   it("routes Take control through the one-click direct-control path with the target element", () => {
     const takeDirectControl = vi.fn(async () => undefined);
-    const claimControl = vi.fn(async () => undefined);
     const requestPointerLock = vi.fn(async () => undefined);
     mocks.useOperatorController.mockReturnValue(controller(vi.fn(async () => undefined), {
       authenticated: true,
       connection: "live",
       takeDirectControl,
-      claimControl,
       requestPointerLock,
     }));
 
@@ -236,7 +247,6 @@ describe("App direct control", () => {
 
     expect(takeDirectControl).toHaveBeenCalledOnce();
     expect(takeDirectControl).toHaveBeenCalledWith(target);
-    expect(claimControl).not.toHaveBeenCalled();
     expect(requestPointerLock).not.toHaveBeenCalled();
   });
 

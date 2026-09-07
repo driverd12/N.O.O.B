@@ -16,6 +16,7 @@ from .models import HID_MOUSE_DELTA_LIMIT, MOUSE_MOVE_BATCH_LIMIT
 
 PROTOCOL_VERSION = 1
 MAX_LINE_BYTES = 1024
+MOUSE_PATH_CAPABILITY = "mouse_path_v1"
 
 
 _DIAGNOSTIC_CODES = frozenset(
@@ -151,6 +152,7 @@ class SerialLink:
         self._abort_generation = 0
         self._last_ack_at = 0.0
         self._firmware: str | None = None
+        self._capabilities: frozenset[str] = frozenset()
         self._reconnects = 0
         self._last_error: str | None = None
         self._last_disconnect_code: str | None = None
@@ -172,6 +174,7 @@ class SerialLink:
             "ready": self.ready,
             "device": self.config.device,
             "firmware": self._firmware,
+            "capabilities": sorted(self._capabilities),
             "last_ack_age_ms": age_ms,
             "reconnects": self._reconnects,
             "last_error": self._last_error,
@@ -252,6 +255,17 @@ class SerialLink:
                         last = await self._send_operation(
                             chunks[0], expected_generation=generation
                         )
+                    elif MOUSE_PATH_CAPABILITY in self._capabilities:
+                        last = await self._send_operation(
+                            {
+                                "op": "mouse_path",
+                                "samples": [
+                                    [chunk["dx"], chunk["dy"], chunk["wheel"]]
+                                    for chunk in chunks
+                                ],
+                            },
+                            expected_generation=generation,
+                        )
                     else:
                         acknowledgements = await self._send_mouse_batch(
                             chunks, expected_generation=generation
@@ -284,6 +298,8 @@ class SerialLink:
         while not self._closing.is_set():
             self._disconnect = asyncio.Event()
             self._session_acknowledged = False
+            self._firmware = None
+            self._capabilities = frozenset()
             try:
                 await self._open_serial()
                 self._reader_task = asyncio.create_task(self._read_loop(), name="noob-serial-reader")
@@ -317,6 +333,8 @@ class SerialLink:
                 await self._close_serial()
                 self._session_id = None
                 self._session_acknowledged = False
+                self._firmware = None
+                self._capabilities = frozenset()
             if not self._closing.is_set():
                 self._reconnects += 1
                 await asyncio.sleep(self.config.reconnect_ms / 1000.0)
@@ -330,6 +348,8 @@ class SerialLink:
             diagnostic_code = "supervisor_error"
         first_transition = self._ready.is_set() or not self._disconnect.is_set()
         self._ready.clear()
+        self._firmware = None
+        self._capabilities = frozenset()
         if first_transition:
             self._abort_generation += 1
             self._last_error = error_name
@@ -441,6 +461,11 @@ class SerialLink:
                             firmware = message.get("fw")
                             if isinstance(firmware, str) and len(firmware) <= 32:
                                 self._firmware = firmware
+                            # A ready event is only a pre-session hint. The
+                            # session ACK below is the authoritative capability
+                            # boundary, including an explicit legacy fallback.
+                            if not self._session_acknowledged:
+                                self._record_capabilities(message)
                             if self.ready:
                                 raise _ProtocolFault("pico_restarted", "Pico restarted")
                         elif message.get("event") == "released":
@@ -471,6 +496,10 @@ class SerialLink:
                         continue
                     if sequence == 0 and message.get("kind") == "ack":
                         self._session_acknowledged = True
+                        firmware = message.get("fw")
+                        if isinstance(firmware, str) and len(firmware) <= 32:
+                            self._firmware = firmware
+                        self._record_capabilities(message, authoritative=True)
                     future = self._pending.get(sequence)
                     if future is not None and not future.done():
                         future.set_result(message)
@@ -507,6 +536,22 @@ class SerialLink:
         if self._sequence == 0:
             self._sequence = 1
         return self._sequence
+
+    def _record_capabilities(
+        self, message: dict[str, Any], *, authoritative: bool = False
+    ) -> None:
+        """Accept only a small, bounded capability list from the Pico."""
+
+        raw = message.get("caps")
+        if (
+            not isinstance(raw, list)
+            or len(raw) > 16
+            or any(not isinstance(item, str) or not 1 <= len(item) <= 32 for item in raw)
+        ):
+            if authoritative:
+                self._capabilities = frozenset()
+            return
+        self._capabilities = frozenset(raw)
 
     async def _send_operation(
         self,
@@ -726,8 +771,17 @@ class SerialLink:
             self._pending[sequence] = future
             try:
                 for attempt in range(2):
+                    if (
+                        expected_generation is not None
+                        and expected_generation != self._abort_generation
+                    ):
+                        raise SerialInterrupted(
+                            "input operation interrupted by emergency release"
+                        )
                     if self._serial is not serial_port or self._session_id != session_id:
                         raise SerialUnavailable("serial session changed during command")
+                    if require_ready and not self.ready:
+                        raise SerialUnavailable("serial session is not ready")
                     try:
                         written = await asyncio.to_thread(serial_port.write, encoded)
                     except (serial.SerialException, OSError) as exc:
@@ -744,6 +798,13 @@ class SerialLink:
                         response = await asyncio.wait_for(asyncio.shield(future), timeout)
                         break
                     except asyncio.TimeoutError:
+                        if (
+                            expected_generation is not None
+                            and expected_generation != self._abort_generation
+                        ):
+                            raise SerialInterrupted(
+                                "input operation interrupted by emergency release"
+                            ) from None
                         if attempt == 1:
                             self._mark_transport_unhealthy(
                                 "SerialTimeout", "ack_timeout"
@@ -754,6 +815,11 @@ class SerialLink:
             finally:
                 self._pending.pop(sequence, None)
 
+        if (
+            expected_generation is not None
+            and expected_generation != self._abort_generation
+        ):
+            raise SerialInterrupted("input operation interrupted by emergency release")
         self._last_ack_at = self._clock()
         if response.get("kind") == "nack":
             self._raise_nack(response)

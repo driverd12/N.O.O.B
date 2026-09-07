@@ -49,6 +49,20 @@ pixel_format = "MJPG"
 max_frame_bytes = 1843200
 validated = false
 
+# Control Mode is shipped as an explicit capability but stays unavailable
+# until this exact profile has been proven on the attached capture appliance.
+[[video.profiles]]
+mode_id = "720p60-control"
+label = "Control Mode - 1280 x 720 - 60 fps"
+width = 1280
+height = 720
+fps = 60
+pixel_format = "MJPG"
+max_frame_bytes = 1843200
+validated = false
+control_mode = true
+mmap_buffers = 2
+
 [[video.profiles]]
 mode_id = "1080p30"
 label = "1920 x 1080 - 30 fps"

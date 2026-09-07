@@ -39,6 +39,8 @@ class MemorySerial:
         event_after_op=None,
         nack_first_op=None,
         drop_after_first_op=None,
+        capabilities=None,
+        ready_capabilities_before_session=None,
         **_kwargs,
     ):
         self.nack_op = nack_op
@@ -54,6 +56,8 @@ class MemorySerial:
         self.event_after_op = event_after_op
         self.nack_first_op = nack_first_op
         self.drop_after_first_op = drop_after_first_op
+        self.capabilities = capabilities
+        self.ready_capabilities_before_session = ready_capabilities_before_session
         self.dropped = False
         self.raised = False
         self.fragmented = False
@@ -118,6 +122,9 @@ class MemorySerial:
                 "sid": message["sid"],
                 "seq": message["seq"],
             }
+            if message["op"] == "session" and self.capabilities is not None:
+                response["caps"] = self.capabilities
+                response["fw"] = "0.2.0"
         event = {
             "v": 1,
             "kind": "event",
@@ -126,6 +133,18 @@ class MemorySerial:
         }
         encoded = (json.dumps(response) + "\n").encode("utf-8")
         event_encoded = (json.dumps(event) + "\n").encode("utf-8")
+        if (
+            message["op"] == "session"
+            and self.ready_capabilities_before_session is not None
+        ):
+            ready = {
+                "v": 1,
+                "kind": "event",
+                "event": "ready",
+                "fw": "legacy",
+                "caps": self.ready_capabilities_before_session,
+            }
+            encoded = (json.dumps(ready) + "\n").encode("utf-8") + encoded
         if message["op"] == self.event_before_ack_op:
             encoded = event_encoded + encoded
         elif message["op"] == self.event_with_ack_op:
@@ -202,7 +221,7 @@ class SerialLinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("release_all", [item["op"] for item in fake.writes])
         await link.stop()
 
-    async def test_mouse_movement_is_pipelined_in_one_bounded_uart_write(self):
+    async def test_old_firmware_mouse_movement_uses_compatible_pipelined_fallback(self):
         fake = MemorySerial()
         link = SerialLink(self.config(), serial_factory=lambda **kwargs: fake)
         await link.start()
@@ -226,6 +245,112 @@ class SerialLinkTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(movement_calls), 1)
         self.assertEqual(movement_calls[0].count(b"\n"), 3)
+        await link.stop()
+
+    async def test_capable_firmware_uses_one_native_mouse_path_and_ack(self):
+        fake = MemorySerial(capabilities=["keyboard", "mouse", "mouse_path_v1"])
+        link = SerialLink(self.config(), serial_factory=lambda **kwargs: fake)
+        await link.start()
+        await link.wait_ready(1.0)
+
+        result = await link.send_command(
+            {"op": "mouse_move", "dx": 300, "dy": -260, "wheel": 127}
+        )
+
+        paths = [item for item in fake.writes if item["op"] == "mouse_path"]
+        self.assertEqual(len(paths), 1)
+        self.assertEqual(
+            paths[0]["samples"],
+            [[127, -127, 127], [127, -127, 0], [46, -6, 0]],
+        )
+        self.assertEqual(result["chunks"], 3)
+        self.assertEqual(result["pico"]["seq"], paths[0]["seq"])
+        self.assertEqual(link.status["capabilities"], ["keyboard", "mouse", "mouse_path_v1"])
+        self.assertEqual(link.status["firmware"], "0.2.0")
+        await link.stop()
+
+    async def test_transport_boundary_clears_stale_firmware_and_capabilities(self):
+        link = SerialLink(self.config(), serial_factory=lambda **_kwargs: MemorySerial())
+        link._firmware = "0.2.0"
+        link._capabilities = frozenset({"mouse_path_v1"})
+        link._ready.set()
+
+        link._mark_transport_unhealthy("SerialUnavailable", "serial_read_failed")
+
+        self.assertFalse(link.ready)
+        self.assertIsNone(link.status["firmware"])
+        self.assertEqual(link.status["capabilities"], [])
+
+    async def test_session_ack_without_capabilities_forces_legacy_fallback(self):
+        fake = MemorySerial(
+            ready_capabilities_before_session=["mouse_path_v1"],
+        )
+        link = SerialLink(self.config(), serial_factory=lambda **kwargs: fake)
+        await link.start()
+        await link.wait_ready(1.0)
+
+        result = await link.send_command(
+            {"op": "mouse_move", "dx": 254, "dy": 0, "wheel": 0}
+        )
+
+        self.assertEqual(result["chunks"], 2)
+        self.assertEqual(link.status["capabilities"], [])
+        self.assertFalse(any(item["op"] == "mouse_path" for item in fake.writes))
+        self.assertEqual(
+            len([item for item in fake.writes if item["op"] == "mouse_move"]),
+            2,
+        )
+        await link.stop()
+
+    async def test_native_mouse_path_retry_reuses_one_sequence_without_replay(self):
+        fake = MemorySerial(
+            capabilities=["mouse_path_v1"],
+            drop_first_op="mouse_path",
+        )
+        link = SerialLink(self.config(), serial_factory=lambda **kwargs: fake)
+        await link.start()
+        await link.wait_ready(1.0)
+
+        result = await link.send_command(
+            {"op": "mouse_move", "dx": 254, "dy": 0, "wheel": 0}
+        )
+
+        paths = [item for item in fake.writes if item["op"] == "mouse_path"]
+        executed = [item for item in fake.executed if item["op"] == "mouse_path"]
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(paths[0]["seq"], paths[1]["seq"])
+        self.assertEqual(len(executed), 1)
+        self.assertEqual(result["chunks"], 2)
+        self.assertTrue(link.ready)
+        await link.stop()
+
+    async def test_emergency_release_interrupts_native_path_before_retry(self):
+        fake = MemorySerial(
+            capabilities=["mouse_path_v1"],
+            drop_all_op="mouse_path",
+        )
+        link = SerialLink(self.config(), serial_factory=lambda **kwargs: fake)
+        await link.start()
+        await link.wait_ready(1.0)
+
+        movement = asyncio.create_task(
+            link.send_command(
+                {"op": "mouse_move", "dx": 254, "dy": 0, "wheel": 0}
+            )
+        )
+        for _ in range(50):
+            if any(item["op"] == "mouse_path" for item in fake.writes):
+                break
+            await asyncio.sleep(0.005)
+        release = asyncio.create_task(link.emergency_release())
+
+        with self.assertRaises(SerialInterrupted):
+            await movement
+        await release
+
+        operations = [item["op"] for item in fake.writes if item["op"] != "session"]
+        self.assertEqual(operations, ["mouse_path", "release_all"])
+        self.assertEqual(link._pending, {})
         await link.stop()
 
     async def test_mouse_batch_retry_reuses_only_the_unresolved_sequence(self):
