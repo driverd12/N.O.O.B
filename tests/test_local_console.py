@@ -1120,6 +1120,10 @@ class LocalConsoleContractTests(unittest.TestCase):
         def wm_runner(command, **_kwargs):
             wm_calls.append(command)
             root.calls.append(("wm", *command))
+            if command[:2] == ("/usr/bin/xdotool", "search"):
+                return subprocess.CompletedProcess(
+                    command, 0, stdout=f"{0x380006E}\n"
+                )
             if command[-1:] == ("add,fullscreen,above",):
                 root.wm_fullscreen = True
             elif command[-1:] == ("remove,fullscreen,above",):
@@ -1141,7 +1145,7 @@ class LocalConsoleContractTests(unittest.TestCase):
             "/usr/bin/wmctrl",
             "-i",
             "-r",
-            "0x1234",
+            "0x380006e",
             "-b",
             "add,fullscreen,above",
         )
@@ -1156,14 +1160,14 @@ class LocalConsoleContractTests(unittest.TestCase):
                 "/usr/bin/wmctrl",
                 "-i",
                 "-r",
-                "0x1234",
+                "0x380006e",
                 "-b",
                 "add,fullscreen,above",
             ),
             wm_calls,
         )
         self.assertIn(
-            ("/usr/bin/xdotool", "windowmap", "--sync", str(0x1234)),
+            ("/usr/bin/xdotool", "windowmap", "--sync", str(0x380006E)),
             wm_calls,
         )
         map_call = (
@@ -1171,7 +1175,7 @@ class LocalConsoleContractTests(unittest.TestCase):
             "/usr/bin/xdotool",
             "windowmap",
             "--sync",
-            str(0x1234),
+            str(0x380006E),
         )
         map_positions = [
             index for index, call in enumerate(root.calls) if call == map_call
@@ -1191,7 +1195,7 @@ class LocalConsoleContractTests(unittest.TestCase):
             "/usr/bin/wmctrl",
             "-i",
             "-r",
-            "0x1234",
+            "0x380006e",
             "-b",
             "remove,fullscreen,above",
         )
@@ -1221,7 +1225,7 @@ class LocalConsoleContractTests(unittest.TestCase):
                 "/usr/bin/wmctrl",
                 "-i",
                 "-r",
-                "0x1234",
+                "0x380006e",
                 "-b",
                 "remove,fullscreen,above",
             ),
@@ -1229,10 +1233,29 @@ class LocalConsoleContractTests(unittest.TestCase):
         )
         self.assertGreaterEqual(
             wm_calls.count(
-                ("/usr/bin/xdotool", "windowmap", "--sync", str(0x1234))
+                ("/usr/bin/xdotool", "windowmap", "--sync", str(0x380006E))
             ),
             3,
         )
+
+    def test_fullscreen_client_xid_resolution_fails_closed_on_ambiguity(self):
+        command = (
+            "/usr/bin/xdotool",
+            "search",
+            "--onlyvisible",
+            "--classname",
+            "^Nooblocalconsole$",
+        )
+
+        def runner(_command, **_kwargs):
+            return subprocess.CompletedProcess(
+                command, 0, stdout="58720366\n60817412\n"
+            )
+
+        with self.assertRaisesRegex(
+            MODULE.LocalConsoleError, "fullscreen_unavailable"
+        ):
+            MODULE.xfce_wm_client_window_id(runner=runner)
 
     def test_leaving_target_source_disarms_before_source_event(self):
         status = MODULE.view_state_from_status(

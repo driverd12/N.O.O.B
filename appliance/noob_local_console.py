@@ -32,6 +32,7 @@ from urllib import error, parse, request
 
 
 APP_TITLE = "N.O.O.B Local Console"
+WM_CLIENT_CLASS = "Nooblocalconsole"
 DEFAULT_GATEWAY = "http://127.0.0.1:8765"
 DEFAULT_SSH_HOST_PUBLIC_KEY = Path("/etc/ssh/ssh_host_ed25519_key.pub")
 PAIRING_CODE_DOMAIN_SEPARATOR = b"N.O.O.B. pairing code v1\0"
@@ -898,6 +899,56 @@ def window_covers_screen(root: Any, *, tolerance: int = 3) -> bool:
     )
 
 
+def xfce_wm_client_window_id(
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
+) -> int:
+    """Resolve the one visible WM client XID for this single-instance app.
+
+    On X11, ``winfo_id()`` identifies Tk's inner widget window, not the
+    reparented WM client listed by ``wmctrl``.  XFCE accepts an EWMH request
+    aimed at that child but does not resize the decorated toplevel.  Resolve
+    the fixed application class instead; the process-wide instance lock makes
+    more than one visible match an invalid state rather than a guessing game.
+    """
+
+    command = (
+        "/usr/bin/xdotool",
+        "search",
+        "--onlyvisible",
+        "--classname",
+        f"^{WM_CLIENT_CLASS}$",
+    )
+    try:
+        completed = runner(
+            command,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LocalConsoleError("fullscreen_unavailable") from exc
+    if completed.returncode != 0 or not isinstance(completed.stdout, str):
+        raise LocalConsoleError("fullscreen_unavailable")
+    try:
+        matches = {
+            int(line, 10)
+            for line in completed.stdout.splitlines()
+            if line.strip()
+        }
+    except ValueError as exc:
+        raise LocalConsoleError("fullscreen_unavailable") from exc
+    if len(matches) != 1:
+        raise LocalConsoleError("fullscreen_unavailable")
+    window_id = matches.pop()
+    if not 0 < window_id <= 0xFFFFFFFF:
+        raise LocalConsoleError("fullscreen_unavailable")
+    return window_id
+
+
 def xfce_fullscreen_commands(
     window_id: int,
     screen_width: int,
@@ -1009,6 +1060,7 @@ class FullscreenController:
         self.command_runner = command_runner
         self.active = False
         self.normal_geometry = ""
+        self.window_id: int | None = None
 
     def enter(self) -> None:
         if self.active:
@@ -1016,7 +1068,8 @@ class FullscreenController:
             return
         self.root.update_idletasks()
         self.normal_geometry = str(self.root.geometry())
-        window_id = int(self.root.winfo_id())
+        window_id = xfce_wm_client_window_id(runner=self.command_runner)
+        self.window_id = window_id
         screen_width = int(self.root.winfo_screenwidth())
         screen_height = int(self.root.winfo_screenheight())
         # Send the EWMH request while XFCE still manages the decorated window.
@@ -1066,17 +1119,18 @@ class FullscreenController:
         # The EWMH request was issued before override-redirect.  At this point
         # XFCE may no longer list the fallback window, so only perform the
         # idempotent X11 map needed after Tk flushes its queued transition.
-        run_wm_commands(
-            (
+        if self.window_id is not None:
+            run_wm_commands(
                 (
-                    "/usr/bin/xdotool",
-                    "windowmap",
-                    "--sync",
-                    str(int(self.root.winfo_id())),
+                    (
+                        "/usr/bin/xdotool",
+                        "windowmap",
+                        "--sync",
+                        str(self.window_id),
+                    ),
                 ),
-            ),
-            runner=self.command_runner,
-        )
+                runner=self.command_runner,
+            )
         self.root.lift()
         self.root.focus_force()
         self.root.update_idletasks()
@@ -1086,7 +1140,7 @@ class FullscreenController:
             self.root.attributes("-topmost", topmost)
             return
         self.active = False
-        window_id = int(self.root.winfo_id())
+        window_id, self.window_id = self.window_id, None
         screen_width = int(self.root.winfo_screenwidth())
         screen_height = int(self.root.winfo_screenheight())
         self.root.withdraw()
@@ -1106,15 +1160,16 @@ class FullscreenController:
         # it with the fullscreen restore geometry, which caused Escape to leave
         # a 1280x720 window on the reference uConsole.
         self.root.update_idletasks()
-        run_wm_commands(
-            xfce_fullscreen_commands(
-                window_id,
-                screen_width,
-                screen_height,
-                enabled=False,
-            ),
-            runner=self.command_runner,
-        )
+        if window_id is not None:
+            run_wm_commands(
+                xfce_fullscreen_commands(
+                    window_id,
+                    screen_width,
+                    screen_height,
+                    enabled=False,
+                ),
+                runner=self.command_runner,
+            )
         self.root.update_idletasks()
         if self.normal_geometry:
             self.root.geometry(self.normal_geometry)
