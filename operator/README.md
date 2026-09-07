@@ -36,9 +36,15 @@ The uConsole must advertise `_noob-kvm._tcp` for automatic discovery. If it
 does not, use its private IP address in the manual field.
 
 Pairing is a one-time trust step. The selected device becomes the default; a
-normal later app launch reconnects it automatically. If its private address
-changes, bounded discovery may refresh the address only when the observed full
-SSH key still matches the stored pin. Unknown or changed keys remain blocked.
+normal later app launch reconnects it automatically. If an established SSH
+tunnel dies during an appliance reboot, the authenticated status loop performs
+one single-flight reconnect attempt at a time and adopts the replacement
+loopback tunnel without re-pairing. Reconnect still uses the stored host-key
+pin, private-address policy, external SSH identity, and managed bearer-token
+file; authentication failures never trigger tunnel replacement. If the
+appliance's private address changes, bounded discovery may refresh the address
+only when the observed full SSH key still matches the stored pin. Unknown or
+changed keys remain blocked.
 Electron and the MCP plugin share canonical `devices.json` version 2 and merge
 `known_hosts` append-only, including safe in-place migration of both legacy
 version-1 layouts. On macOS both use

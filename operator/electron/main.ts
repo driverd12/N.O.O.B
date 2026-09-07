@@ -15,6 +15,7 @@ import { releaseOwnedLeaseBestEffort } from "./release-ownership.js";
 import { developmentRendererUrl, isTrustedIpcSource } from "./renderer-policy.js";
 import { operatorSupportDirectory } from "./runtime-paths.js";
 import { installSingleInstanceGuard } from "./single-instance.js";
+import { SingleFlightTask } from "./single-flight.js";
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -41,6 +42,7 @@ const RELEASE_DEADLINE_MS = 2_000;
 let safeToQuit = false;
 let quitReleaseInFlight: Promise<void> | null = null;
 let trustedOperatorWindow: BrowserWindow | null = null;
+const tunnelReconnect = new SingleFlightTask();
 const primaryInstance = installSingleInstanceGuard(
   app,
   () => trustedOperatorWindow,
@@ -80,6 +82,48 @@ async function adoptDeviceConnection(connection: DeviceConnection) {
     await applyManagedTokenBestEffort(gateway, managedTokenFile);
   }
   return { config: currentConfig(), device: connection.device };
+}
+
+async function settleTunnelReconnectBestEffort(): Promise<void> {
+  try {
+    await tunnelReconnect.settle();
+  } catch {
+    // A failed recovery leaves the operator explicitly disconnected. The
+    // requested device switch, token change, or shutdown may proceed safely.
+  }
+}
+
+function isReconnectableTunnelFailure(error: unknown): boolean {
+  return gatewayConnectionMode === "ssh-tunnel" &&
+    !bootstrapAuthenticationFromStdin &&
+    !safeToQuit &&
+    quitReleaseInFlight === null &&
+    error instanceof GatewayClientError &&
+    error.publicError.code === "gateway_unreachable" &&
+    error.publicError.status === null;
+}
+
+async function reconnectTunnelAfterFailure(
+  failedGateway: GatewayClient,
+  error: unknown,
+): Promise<boolean> {
+  if (!isReconnectableTunnelFailure(error)) return false;
+  try {
+    await tunnelReconnect.run(async () => {
+      if (
+        gateway !== failedGateway ||
+        gatewayConnectionMode !== "ssh-tunnel" ||
+        safeToQuit ||
+        quitReleaseInFlight !== null
+      ) return;
+      const connection = await manager().connectDefault();
+      if (connection === null) throw new Error("default_device_not_registered");
+      await adoptDeviceConnection(connection);
+    });
+  } catch {
+    return false;
+  }
+  return gateway !== failedGateway;
 }
 
 function trustedHandle<TArgs extends unknown[], TResult>(
@@ -173,6 +217,7 @@ function registerIpc(): void {
     if (typeof candidateId !== "string" || typeof expectedFingerprint !== "string" || typeof profileName !== "string") {
       publicFailure(new Error("invalid_device_pair_request"));
     }
+    await settleTunnelReconnectBestEffort();
     await releaseOwnedBestEffort(trustedOperatorWindow, "device-switch");
     gateway.clearToken();
     try {
@@ -186,6 +231,7 @@ function registerIpc(): void {
 
   trustedHandle("noob:connect-known-device", async (_event, deviceId: unknown) => {
     if (typeof deviceId !== "string") publicFailure(new Error("invalid_device_id"));
+    await settleTunnelReconnectBestEffort();
     await releaseOwnedBestEffort(trustedOperatorWindow, "device-switch");
     gateway.clearToken();
     try {
@@ -199,6 +245,7 @@ function registerIpc(): void {
     if (typeof token !== "string") {
       publicFailure(new GatewayClientError("invalid_token"));
     }
+    await settleTunnelReconnectBestEffort();
     try {
       gateway.setToken(token);
       return await gateway.status();
@@ -209,14 +256,23 @@ function registerIpc(): void {
   });
 
   trustedHandle("noob:clear-token", async () => {
+    await settleTunnelReconnectBestEffort();
     await releaseOwnedBestEffort(null, "token-cleared");
     gateway.clearToken();
   });
 
   trustedHandle("noob:status", async () => {
+    const failedGateway = gateway;
     try {
-      return await gateway.status();
+      return await failedGateway.status();
     } catch (error) {
+      if (await reconnectTunnelAfterFailure(failedGateway, error)) {
+        try {
+          return await gateway.status();
+        } catch (reconnectedError) {
+          publicFailure(reconnectedError);
+        }
+      }
       publicFailure(error);
     }
   });
@@ -545,6 +601,7 @@ if (primaryInstance) app.on("before-quit", (event) => {
   if (quitReleaseInFlight !== null) return;
   quitReleaseInFlight = (async () => {
     try {
+      await settleTunnelReconnectBestEffort();
       await releaseWithDeadline(null, "app-quit");
       await manager().close();
     } finally {

@@ -127,6 +127,10 @@ can change persistent machine state.
 - Unplug/replug the FT232H and require a new session before further input.
 - Restart and reboot the uConsole, then verify both degraded startup and automatic
   recovery when the devices return.
+- Leave the packaged desktop operator open across one appliance reboot. Require
+  its pinned SSH child to exit, exactly one replacement tunnel to appear after
+  the appliance returns, and authenticated status/video to recover without a
+  second pairing step or an application restart.
 - While a uConsole key is held, unplug either local evdev device (or stop the
   service) and verify `release_all`, disarm, and no automatic re-arm after the
   device reconnects.

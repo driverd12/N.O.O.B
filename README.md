@@ -294,9 +294,9 @@ MacBook target:
 | UART | FT232H session at 115200 8N1 with request acknowledgements and zero-replay sequencing |
 | HID | Pico WH enumerated as native keyboard and mouse; target-visible keyboard, pointer, and button actions |
 | Local controls | uConsole keyboard and trackball forwarded through the shared lease; native left, right, and middle mapping retained |
-| Desktop operator | Live Electron view, authenticated ownership, safe release, and automatic stream recovery after a gateway restart |
+| Desktop operator | Live Electron view, authenticated ownership, safe release, automatic stream recovery, and pinned-tunnel recovery after an appliance reboot |
 | Agent path | Bounded API opened Chrome, created a tab, navigated to YouTube, and was verified through a fresh capture frame |
-| Automated checks | 258 Python gateway/Pico/camera tests (plus 83 subtests; one optional test skipped), 169 Electron tests across 25 files, and 65 agent-plugin tests across 11 files passing; Electron lint/build/package verification, plugin typecheck/build, lock checks, and both npm dependency audits clean |
+| Automated checks | 259 Python gateway/Pico/camera tests (plus 83 subtests; one optional test skipped), 172 Electron tests across 26 files, and 65 agent-plugin tests across 11 files passing; Electron lint/build/package verification, plugin typecheck/build, lock checks, and both npm dependency audits clean |
 
 This is a working prototype, not a certification claim. The full reboot and
 failure-injection matrix in [Acceptance](docs/acceptance.md) remains the bar for
